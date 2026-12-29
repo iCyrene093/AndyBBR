@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * AndyBBR 1.3.0, derived from net/ipv4/tcp_bbr.c in Linux v6.1.174.
+ * AndyBBR 1.4.0, derived from net/ipv4/tcp_bbr.c in Linux v6.1.174.
  * Changes by AndyBBR contributors, 2026-12-29: separate bulk RTT
- * sampling, bounded PROBE_BW cwnd gain and independent registration.
+ * sampling, guarded PROBE_BW cwnd gain and independent registration.
  * See README.md for the scope of the experiment and upstream source.
  */
 /* Bottleneck Bandwidth and RTT (BBR) congestion control
@@ -119,7 +119,9 @@ struct bbr {
 		round_start:1,	     /* start of packet-timed tx->ack round? */
 		idle_restart:1,	     /* restarting after idle? */
 		probe_rtt_round_done:1,  /* a BBR_PROBE_RTT round at 4 pkts? */
-		unused:13,
+		early_rtt:9,
+		early_samples:2,
+		pressure:2,
 		lt_is_sampling:1,    /* taking long-term ("LT") samples now? */
 		lt_rtt_cnt:7,	     /* round trips in long-term interval */
 		lt_use_bw:1;	     /* use lt_bw as our bw estimate? */
@@ -133,7 +135,8 @@ struct bbr {
 		full_bw_cnt:2,	/* number of rounds without large bw gains */
 		cycle_idx:3,	/* current index in pacing_gain cycle array */
 		has_seen_rtt:1, /* have we seen an RTT sample yet? */
-		unused_b:5;
+		severe:1,
+		loss_hi:4;
 	u32	prior_cwnd;	/* prior cwnd upon entering loss recovery */
 	u32	full_bw;	/* recent bw, to estimate if pipe is full */
 
@@ -143,7 +146,7 @@ struct bbr {
 	u32	ack_epoch_acked:20,	/* packets (S)ACKed in sampling epoch */
 		extra_acked_win_rtts:5,	/* age of extra_acked, in round trips */
 		extra_acked_win_idx:1,	/* current index in extra_acked array */
-		unused_c:6;
+		loss_lo:6;
 };
 
 #define CYCLE_LEN	8	/* number of phases in a pacing gain cycle */
@@ -334,6 +337,27 @@ static u32 bbr_tso_segs_goal(struct sock *sk)
 
 	return min(segs, 0x7FU);
 }
+
+#ifdef ANDY_TSO_GOAL
+/* This API requests a target count for the current MSS, not a minimum. */
+static u32 andy_tso_segs(struct sock *sk, unsigned int mss_now)
+{
+	u32 limit = min_t(u32, READ_ONCE(sk->sk_gso_max_size),
+			  GSO_LEGACY_MAX_SIZE);
+	u32 max_segs = min_t(u32, READ_ONCE(sk->sk_gso_max_segs), 127);
+	u32 bytes, segs;
+
+	if (!mss_now || !max_segs || limit <= MAX_TCP_HEADER + 1)
+		return 1;
+	limit = (limit - 1 - MAX_TCP_HEADER) / mss_now;
+	if (!limit)
+		return 1;
+	bytes = min_t(unsigned long, READ_ONCE(sk->sk_pacing_rate) >>
+		      READ_ONCE(sk->sk_pacing_shift), GSO_LEGACY_MAX_SIZE);
+	segs = max_t(u32, bytes / mss_now, bbr_min_tso_segs(sk));
+	return min(segs, min(limit, max_segs));
+}
+#endif
 
 /* Save "last known good" cwnd so we can restore it after losses or PROBE_RTT */
 static void bbr_save_cwnd(struct sock *sk)
@@ -1010,44 +1034,89 @@ static void bbr_update_min_rtt(struct sock *sk, const struct rate_sample *rs)
 		bbr->idle_restart = 0;
 }
 
-/* AndyBBR: keep the original propagation-delay filter and PROBE_RTT.
- * Also track the best RTT of sustained data over the previous and
- * current eight delivery rounds, in 64 us ticks. Ignore handshake,
- * small flights, delayed ACK and retransmission samples. Only raise
- * the PROBE_BW window ceiling, never the pacing rate or sending time.
+/* Evidence must predate a large flight. A queue that grows only after
+ * ramp-up must not qualify a path for additional inflight data. Keep
+ * socket-local state in unused bits of the original BBR control block.
  */
 static void andy_update_bulk(struct bbr *bbr, const struct rate_sample *rs)
 {
 	u16 tick;
+	u32 lost = (bbr->loss_hi << 6) | bbr->loss_lo;
 
-	if (bbr->round_start && !(bbr->rtt_cnt & 7)) {
-		bbr->bulk_prev = bbr->bulk_now;
-		bbr->bulk_now = 0;
+	if (bbr->round_start) {
+		/* Approximate loss per flight. Count small loss reports together
+		 * so that rounding a percentage per ACK cannot hide them.
+		 */
+		u32 flight = max_t(u32, rs->prior_in_flight, 1);
+
+		if (lost == 1023 || lost * 10 >= flight) {
+			bbr->severe = 1;
+			bbr->pressure = 3;
+		} else if (lost * 100 >= flight) {
+			if (bbr->pressure < 3)
+				bbr->pressure++;
+		} else if (bbr->pressure) {
+			bbr->pressure--;
+			if (!bbr->pressure)
+				bbr->severe = 0;
+		}
+		lost = 0;
+		if (!(bbr->rtt_cnt & 7)) {
+			bbr->bulk_prev = bbr->bulk_now;
+			bbr->bulk_now = 0;
+		}
 	}
+	if (rs->losses > 0)
+		lost = min_t(u32, 1023, lost + (u32)rs->losses);
+	bbr->loss_hi = lost >> 6;
+	bbr->loss_lo = lost & 63;
 	if (rs->is_ack_delayed || rs->is_retrans || rs->is_app_limited ||
-	    rs->prior_in_flight < 16 || rs->acked_sacked < 2 ||
-	    rs->rtt_us < 64 || rs->rtt_us > 1000000)
+	    rs->acked_sacked < 2 || rs->rtt_us < 64 || rs->rtt_us > 1000000)
 		return;
 	tick = rs->rtt_us >> 6;
-	bbr->bulk_now = min_not_zero(bbr->bulk_now, tick);
+	if (bbr->mode == BBR_STARTUP && bbr->rtt_cnt <= 6 &&
+	    rs->prior_in_flight >= 4 && rs->prior_in_flight <= 48) {
+		u16 early = bbr->early_rtt;
+
+		bbr->early_rtt = min_not_zero(early, clamp_t(u16, tick >> 1, 1, 511));
+		if (bbr->early_samples < 3)
+			bbr->early_samples++;
+	}
+	if (rs->prior_in_flight >= 16)
+		bbr->bulk_now = min_not_zero(bbr->bulk_now, tick);
 }
 
-static u32 andy_cwnd_gain(const struct bbr *bbr)
+static u32 andy_cwnd_gain(struct sock *sk)
 {
+	const struct bbr *bbr = inet_csk_ca(sk);
 	u32 base = bbr->min_rtt_us;
 	u32 bulk = min_not_zero(bbr->bulk_now, bbr->bulk_prev) << 6;
-	u32 gain;
+	u32 early = bbr->early_rtt << 7;
+	u32 gain, margin, srtt, budget;
 
-	/* Leave ordinary RTT ratios and long-term policer handling alone.
-	 * For this path, allow 1.10 data BDP. Cap compensation at 41 ms
-	 * of delivery and 3.875 base BDP to bound queue feedback.
-	 * The BBR gain field is ten bits with eight fractional bits.
-	 */
-	if (!bulk || !base || base > 20000 || bulk < 2 * base ||
-	    bbr->lt_use_bw || bbr->rtt_cnt < 4)
+	if (!base || base > 20000 || bbr->lt_use_bw || bbr->rtt_cnt < 4 ||
+	    bbr->early_samples < 2 || early < 2 * base || bulk < 2 * base ||
+	    bbr->severe || bbr_bdp(sk, bbr_bw(sk), BBR_UNIT) < 128)
 		return bbr_cwnd_gain;
-	gain = min_t(u32, bulk * (BBR_UNIT * 11 / 10),
-		     41000U * BBR_UNIT) / base;
+
+	/* Do not chase an increasing queue. A sustained large increase or
+	 * severe loss returns the window to the stock BBR gain. */
+	if (bulk > early + early / 3)
+		return bbr_cwnd_gain;
+	bulk = min(bulk, early + 3000U);
+	margin = 281U - 5U * bbr->pressure;
+	budget = min_t(u32, bulk * margin, 41000U * BBR_UNIT);
+	/* A shared bottleneck can inflate SRTT even when the minimum
+	 * stays low. Withdraw only the extra budget as the queue grows.
+	 */
+	srtt = tcp_sk(sk)->srtt_us >> 3;
+	early += max_t(u32, early / 10, 1000);
+	if (srtt > early) {
+		u32 excess = min_t(u32, srtt - early, 41000);
+
+		budget -= min_t(u32, budget, excess * 2 * BBR_UNIT);
+	}
+	gain = budget / base;
 	return clamp_t(u32, gain, bbr_cwnd_gain, BBR_UNIT * 31 / 8);
 }
 
@@ -1068,7 +1137,7 @@ static void bbr_update_gains(struct sock *sk)
 		bbr->pacing_gain = (bbr->lt_use_bw ?
 				    BBR_UNIT :
 				    bbr_pacing_gain[bbr->cycle_idx]);
-		bbr->cwnd_gain	 = andy_cwnd_gain(bbr);
+		bbr->cwnd_gain	 = andy_cwnd_gain(sk);
 		break;
 	case BBR_PROBE_RTT:
 		bbr->pacing_gain = BBR_UNIT;
@@ -1117,6 +1186,8 @@ static void bbr_init(struct sock *sk)
 	tp->snd_ssthresh = TCP_INFINITE_SSTHRESH;
 	bbr->rtt_cnt = 0;
 	bbr->bulk_now = bbr->bulk_prev = 0;
+	bbr->early_rtt = bbr->early_samples = 0;
+	bbr->loss_lo = bbr->loss_hi = bbr->pressure = bbr->severe = 0;
 	bbr->next_rtt_delivered = tp->delivered;
 	bbr->prev_ca_state = TCP_CA_Open;
 	bbr->packet_conservation = 0;
@@ -1227,7 +1298,11 @@ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
 	.cwnd_event	= bbr_cwnd_event,
 #endif
 	.ssthresh	= bbr_ssthresh,
+#ifdef ANDY_TSO_GOAL
+	.tso_segs	= andy_tso_segs,
+#elif defined(ANDY_MIN_TSO)
 	.min_tso_segs	= bbr_min_tso_segs,
+#endif
 	.get_info	= bbr_get_info,
 	.set_state	= bbr_set_state,
 };
@@ -1253,4 +1328,4 @@ MODULE_AUTHOR("Yuchung Cheng <ycheng@google.com>");
 MODULE_AUTHOR("Soheil Hassas Yeganeh <soheil@google.com>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("AndyBBR with bounded bulk RTT window adjustment");
-MODULE_VERSION("1.3.0");
+MODULE_VERSION("1.4.0");

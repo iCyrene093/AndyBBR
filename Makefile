@@ -16,3 +16,10 @@ endif
 ifneq ($(shell grep 'get_random_u32_below' $(random_header)),)
 ccflags-y += -DANDY_RANDOM_BELOW
 endif
+# Some vendor kernels (including XanMod with the BBR backport) request
+# a complete segment count instead of a minimum. Use the actual API.
+ifneq ($(shell grep -E 'tso_segs[[:space:]]*.*unsigned int mss_now' $(tcp_header)),)
+ccflags-y += -DANDY_TSO_GOAL
+else ifneq ($(shell grep -w min_tso_segs $(tcp_header)),)
+ccflags-y += -DANDY_MIN_TSO
+endif

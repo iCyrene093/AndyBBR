@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=1.3.0
+version=1.4.0
 kernel=$(uname -r)
 source_dir=/usr/src/andybbr-$version
 module=tcp_andybbr
@@ -19,16 +19,31 @@ headers() {
 toolchain() {
     local config=/lib/modules/$1/build/include/generated/autoconf.h major
     if grep -qs '^#define CONFIG_CC_IS_CLANG 1' "$config"; then
-        echo clang
+        major=$(sed -n 's/^#define CONFIG_CLANG_VERSION \([0-9]*\).*/\1/p' "$config")
+        if [[ $major =~ ^[0-9]+$ ]] && ((major >= 10000)); then echo "clang-$((major/10000))"; else echo clang; fi
     else
         major=$(sed -n 's/^#define CONFIG_GCC_VERSION \([0-9]*\).*/\1/p' "$config")
         if [[ $major =~ ^[0-9]+$ ]] && ((major >= 10000)); then echo "gcc-$((major/10000))"; else echo gcc; fi
     fi
 }
+llvm_tools() {
+    local tool
+    for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-objdump llvm-readelf; do
+        has "$tool$1" || return 1
+    done
+}
 compiler_ok() {
     local cc
     cc=$(toolchain "$1")
-    if [[ $cc == clang ]]; then has clang && has ld.lld && has llvm-ar && has llvm-nm && has llvm-objcopy
+    if [[ $cc == clang* ]]; then
+        llvm_tools "${cc#clang}" && return 0
+        llvm_tools "" || return 1
+        if [[ $cc == clang-* ]]; then
+            local installed
+            installed=$(clang -dumpversion)
+            [[ ${installed%%.*} =~ ^[0-9]+$ && ${installed%%.*} -ge ${cc#clang-} ]] || return 1
+        fi
+        return 0
     else has "$cc" || has gcc; fi
 }
 manager=unknown
@@ -38,8 +53,23 @@ done
 header_package() {
     local flavor k=$1
     case $manager in
-        apt-get) echo "linux-headers-$k" ;;
-        dnf|yum) echo "kernel-devel-$k" ;;
+        apt-get)
+            case "$k" in
+                *-pve)
+                    if apt-cache show "pve-headers-$k" >/dev/null 2>&1 &&
+                       ! apt-cache show "proxmox-headers-$k" >/dev/null 2>&1; then
+                        echo "pve-headers-$k"
+                    else
+                        echo "proxmox-headers-$k"
+                    fi ;;
+                *) echo "linux-headers-$k" ;;
+            esac ;;
+        dnf|yum)
+            case "$k" in
+                *uek*) echo "kernel-uek-devel-$k" ;;
+                *-rt*|*.rt[0-9]*) echo "kernel-rt-devel-$k" ;;
+                *) echo "kernel-devel-$k" ;;
+            esac ;;
         pacman)
             [[ -f /usr/lib/modules/$k/pkgbase ]] || return 1
             flavor=$(cat "/usr/lib/modules/$k/pkgbase")
@@ -106,8 +136,12 @@ prepare_kernel() {
     if ! compiler_ok "$k"; then
         (( ! skip )) || return 1
         cc=$(toolchain "$k")
-        if [[ $cc == clang ]]; then
-            packages clang llvm lld || return 1
+        if [[ $cc == clang* ]]; then
+            if [[ $manager == apt-get && $cc == clang-* ]]; then
+                packages "$cc" "llvm-${cc#clang-}" "lld-${cc#clang-}" || packages clang llvm lld || return 1
+            else
+                packages clang llvm lld || return 1
+            fi
         else
             pkgs=(gcc)
             case $manager in
@@ -472,18 +506,75 @@ remove_module() {
     echo "Uninstalled. Retained $source_dir and build dependencies."
 }
 
+# Only retire an uninstalled, failed stock 1.3.0 registration. Never
+# delete a source directory or touch modules used by another kernel.
+recover_failed_130() {
+    local old=/var/lib/dkms/andybbr/1.3.0 log status saved
+    [[ -d $old && ! -L $old && ! -d /sys/module/tcp_andybbr &&
+       ! -e $state/mode && ! -e $loadfile ]] || return 0
+    status=$(LC_ALL=C dkms status -m andybbr -v 1.3.0) || return 0
+    [[ $status == 'andybbr/1.3.0: added' || $status == 'andybbr, 1.3.0: added' ]] || return 0
+    [[ $(readlink -f "$old/source") == /usr/src/andybbr-1.3.0 ]] || return 0
+    log=$old/build/make.log
+    [[ -s $log && ! -L $log ]] || return 0
+    (cd "$old/source" && sha256sum --check --status <<'SUMS'
+4abf53dbfa4e9f9d33df67417e4ae7dbd5b6fd00d7731067bd428f5f890ce75b  Makefile
+67d7b338ed9bc6841a1f2395847db56c639557de14931f7958804f2601a82086  build.sh
+68288c5940354b42bccfebe1cf27f6df39db3104c1c917b701607d9b7b166673  dkms.conf
+0a28c4dbca34aa0e4ea3d344413371b2cdaf9f5f6bc335e8d6d4f139461ce50f  tcp_andybbr.c
+SUMS
+    ) || return 0
+    saved=$(mktemp -d /var/lib/andybbr-failed-1.3.0-XXXXXXXX)
+    cp -p "$log" "$saved/make.log"
+    cp -a /usr/src/andybbr-1.3.0 "$saved/source"
+    echo "Saved the failed 1.3.0 build log and sources in $saved."
+    dkms remove andybbr/1.3.0 --all
+}
+
+# A loaded congestion-control module can be pinned by listeners. Keep it
+# running while DKMS stages the replacement for the next normal reboot.
+stage_upgrade() {
+    local k status
+    local -a targets=("${other_kernels[@]}" "$kernel")
+    for k in "${targets[@]}"; do
+        prepare_kernel "$k" || die "Cannot prepare $k. No switch requested."
+    done
+    for k in "${targets[@]}"; do
+        dkms build -m andybbr -v "$version" -k "$k" ||
+            die "Build failed for $k. Keep running the previous version."
+    done
+    # Replace the current boot kernel last. Do not unload in-use sockets.
+    for k in "${targets[@]}"; do
+        install_kernel "$k" || die "Cannot verify $k. Check DKMS and retry --upgrade before rebooting."
+    done
+    if [[ -d /var/lib/dkms/andybbr/1.3.0 ]]; then
+        status=$(dkms status -m andybbr -v 1.3.0)
+        if grep -Eq ':[[:space:]]*installed' <<<"$status"; then
+            die 'A kernel still uses 1.3.0 on disk. Inspect dkms status before rebooting.'
+        fi
+        dkms remove andybbr/1.3.0 --all
+    fi
+    for k in "${targets[@]}"; do
+        [[ $(modinfo -k "$k" -F version "$module") == "$version" ]] ||
+            die "Module missing for $k. Repair before rebooting."
+    done
+    echo "AndyBBR $version staged. Current module and saved settings preserved."
+    echo 'Reboot to finish, then check /sys/module/tcp_andybbr/version and the TCP default.'
+}
+
 main() {
-    local previous ref="" local_dir="" mode=global skip=0 check=0 running=0 f v k
+    local previous ref="" local_dir="" mode=global skip=0 check=0 running=0 upgrade=0 f v k
     local -a files=(Makefile dkms.conf build.sh tcp_andybbr.c)
     while (($#)); do
         case "$1" in
             --ref) ref=${2:?expected Git commit}; shift ;;
+            --upgrade) upgrade=1 ;;
             --check) check=1 ;;
             --running-only) running=1 ;;
             --no-deps) skip=1 ;;
             --module-only) mode=module ;;
             --remove) mode=remove ;;
-            --help|-h) echo 'sudo bash install.sh [--check] [--running-only] [--no-deps] [--ref FULL_COMMIT] [--module-only | --remove]'; return ;;
+            --help|-h) echo 'sudo bash install.sh [--check] [--running-only] [--no-deps] [--ref FULL_COMMIT] [--module-only | --upgrade | --remove]'; return ;;
             *) die "Unknown argument $1" ;;
         esac
         shift
@@ -503,8 +594,14 @@ main() {
         exec 8>/run/andybbr-install.lock
         flock -n 8 || die 'Another installation is in progress.'
     fi
-    if [[ -d /sys/module/$module && $(cat "/sys/module/$module/version") != "$version" ]]; then
-        die 'A different AndyBBR is loaded. Remove it first.'
+    if ((upgrade)); then
+        [[ $mode == global && $running == 0 && -f $state/mode && -d /sys/module/$module &&
+           $(cat "/sys/module/$module/version") == 1.3.0 ]] ||
+            die '--upgrade requires a managed, loaded 1.3.0 installation and all kernels.'
+        mode=$(cat "$state/mode")
+        [[ $mode == global || $mode == module ]] || die 'Invalid saved installation mode.'
+    elif [[ -d /sys/module/$module && $(cat "/sys/module/$module/version") != "$version" ]]; then
+        die 'Different module loaded. For managed 1.3.0 use --upgrade, otherwise remove the old version first.'
     fi
     if [[ $mode == remove ]]; then remove_module; return; fi
     supported "$kernel" || die "Unsupported kernel $kernel"
@@ -536,7 +633,9 @@ main() {
     grep -Fqx "PACKAGE_VERSION=\"$version\"" "$local_dir/dkms.conf" || die 'Source version mismatch.'
     if [[ -z $ref ]]; then common_deps; fi
     prepare_kernel "$kernel" || die "Cannot prepare running kernel $kernel. Check enabled repositories and kernel headers."
+    if (( ! upgrade )); then recover_failed_130; fi
     for v in /var/lib/dkms/andybbr/[0-9]*; do
+        if ((upgrade)) && [[ ${v##*/} == 1.3.0 ]]; then continue; fi
         [[ ! -d $v || ${v##*/} == "$version" ]] || die 'Remove the previous DKMS version first.'
     done
     if [[ -e $source_dir ]]; then
@@ -546,6 +645,7 @@ main() {
         for f in "${files[@]}"; do install -m 644 "$local_dir/$f" "$source_dir/$f"; done
     fi
     if [[ ! -d /var/lib/dkms/andybbr/$version ]]; then dkms add -m andybbr -v "$version"; fi
+    if ((upgrade)); then stage_upgrade; return; fi
     install_kernel "$kernel" || die "Build or module verification failed for $kernel."
     for k in "${other_kernels[@]}"; do
         if ! prepare_kernel "$k" || ! install_kernel "$k"; then
