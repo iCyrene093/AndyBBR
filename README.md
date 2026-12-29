@@ -16,33 +16,20 @@
 
 ## 一键安装
 
-> **已安装 1.3.0** 请用[原地升级](#原地升级)命令，重启一次完成切换。
->
-> **从 1.2.0 升级**请先按[升级与卸载](#升级与卸载)移除旧版及自行创建的专用路由。全新安装可直接运行下方命令。只想加载模块、保留当前默认算法和守护策略时，在安装命令末尾右括号之前加 `--module-only`。
+在 Linux TCP **发送端**运行下面这条命令。首次安装、重复检查和从官方托管的 1.3.0 或更高版本升级，都用同一条命令。它读取 main 分支的稳定版，不自动重启。默认全局启用，升级沿用原来的全局或仅模块模式。
 
-在**发送端 Linux 宿主机**运行。首个 HTTPS 下载需要可用的 CA 证书、curl 或 wget，以及 sh、mktemp 和管理员权限。安装引导脚本可补装 Bash 和 curl。建议先[审阅固定版本的安装脚本](https://github.com/iCyrene093/AndyBBR/blob/74ce209edf481261156a38bec9238ac1d0a1d419/install.sh)。下方两条命令任选一条。
-
-**已是 root**
-
-```bash
-ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sh "$f" "$ref")
+```sh
+(set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u=https://raw.githubusercontent.com/iCyrene093/AndyBBR/397ac71fab48c27aa33cc8a5a489d210ce7b842e/bootstrap.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; echo "120ca404d47cab96c46c8d96a58350f8bb714c6273914bf8c8fe56212c4bea97  $f" | sha256sum -c -; if [ "$(id -u)" = 0 ]; then sh "$f"; else sudo sh "$f"; fi)
 ```
 
-**使用 sudo**
+需要 sh、mktemp、sha256sum、awk、可用的 CA 证书、curl 或 wget，非 root 用户需 sudo。首次下载的[引导脚本](https://github.com/iCyrene093/AndyBBR/blob/397ac71fab48c27aa33cc8a5a489d210ce7b842e/bootstrap.sh)固定到提交并核对 SHA-256。它可补装 Bash 和 curl，再按 main 的 SHA256SUMS 校验安装器及四个构建文件，全部通过后才运行。校验能发现损坏或发布期间的混版，仍需信任仓库及 HTTPS。若刚发布出现校验错误，请等待缓存同步后重试，不要跳过校验。
 
-```bash
-ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sudo sh "$f" "$ref")
-```
-
-命令使用固定提交的 [bootstrap.sh](https://github.com/iCyrene093/AndyBBR/blob/74ce209edf481261156a38bec9238ac1d0a1d419/bootstrap.sh) 和安装器，拥塞控制模块为 1.4.0。安装器按需调用系统包管理器安装构建依赖，使用 DKMS 编译并加载 `tcp_andybbr`，写入 `/etc/modules-load.d/andybbr.conf`。安装器不重启系统或业务。已配置开发环境时可在命令末尾的右括号前加 `--no-deps`。不要把第三方镜像返回的未知脚本直接交给 root 执行。
-
-也可以先下载源码检查，再本地安装。
+只想加载模块时，首次安装可在源码目录使用 `sudo bash install.sh --module-only`。1.2.0 及未托管安装请先查看[升级与卸载](#升级与卸载)。
 
 ```bash
 git clone https://github.com/iCyrene093/AndyBBR.git
 cd AndyBBR
-git checkout 74ce209edf481261156a38bec9238ac1d0a1d419
-sudo bash install.sh
+sha256sum -c SHA256SUMS && sudo bash install.sh
 ```
 
 ### 自动检查依赖和多内核构建
@@ -51,7 +38,7 @@ sudo bash install.sh
 2. 用开发包生成的 `UTS_RELEASE` 检查版本，构建后再用 `modinfo` 核对模块版本和 `vermagic`。运行内核验证失败会中止，备用内核失败会逐项告警。请在切换到该内核前修复。不会强行安装不同版本的头文件来通过检查。
 3. Debian/Ubuntu 使用 `linux-headers-<内核版本>`，DNF/YUM 使用 `kernel-devel-<内核版本>`。其他包管理器按内核变体或系列寻找候选开发包。旧版本已下架、定制内核无包、仓库未提供 DKMS、签名或编译器不兼容时仍可能失败。安装器不会启用第三方软件源。构建环境可参考 [Linux 外部模块文档](https://docs.kernel.org/kbuild/modules.html) 和 [RHEL 内核模块构建说明](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/epub/managing_monitoring_and_updating_the_kernel/installing-the-kernel_assembly_the-linux-kernel)。
 
-源码目录下可运行 `bash install.sh --check` 只读检查依赖。`--running-only` 仅处理正在运行的内核，`--no-deps` 跳过安装依赖，`--module-only` 保留现有 TCP 默认值。通过 GitHub 安装时把参数加在命令最后的 `"$ref"` 和 `)` 之间。只读检查不会验证远端软件源是否仍供应目标软件包。
+源码目录下可运行 `bash install.sh --check` 只读检查依赖。`--running-only` 仅处理正在运行的内核，`--no-deps` 跳过安装依赖，`--module-only` 保留现有 TCP 默认值。带参数运行时请使用上方源码方式。只读检查不会验证远端软件源是否仍供应目标软件包。
 
 ## 启用与验证
 
@@ -171,15 +158,9 @@ ip -4 route del "$peer/32" via "$gateway" dev "$dev" metric 43154
 
 ### 原地升级
 
-使用官方 1.3.0 安装器且模块仍在运行的主机，执行下方命令。已是 root 可去掉 `sudo`。
+再次执行[一键安装](#一键安装)。安装器读取保存的模式、内存模块和 DKMS 注册版本，拒绝降级。先准备所有识别到的内核并编译，再逐个安装，当前内核排在最后。核对磁盘版本与 vermagic 后清理不再被任何内核使用的旧 DKMS 注册。保留首次安装前的 TCP 默认值、系统参数和回切规则备份。已安装版本相同且配置完整时复核各内核，不重复切换。
 
-```bash
-ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sudo sh "$f" "$ref" --upgrade)
-```
-
-安装器先为识别到的所有内核编译 1.4.0，成功后再按内核安装，运行中的内核排在最后。保留原模式、守护规则备份和首次安装前的默认算法。已建立连接和监听套接字继续使用内存中的 1.3.0。**脚本本身不重启**。核对 `dkms status -m andybbr` 和 `modinfo -F version tcp_andybbr`，确认目标内核的磁盘版本为 1.4.0 后择时重启。重启会短暂中断连接。启动后以 `cat /sys/module/tcp_andybbr/version` 为准。
-
-安装阶段中断可能造成不同内核的磁盘版本不同。请先查看 DKMS 状态并修复，再重试 `--upgrade`，切勿在有错误时直接重启。此选项不能和 `--running-only` 一起使用。
+**旧模块在内存中时，需要择机重启完成切换。** 安装器不会强制卸载或断开连接。先检查 `dkms status -m andybbr` 和 `modinfo -F version tcp_andybbr`，重启后检查 `cat /sys/module/tcp_andybbr/version`。中断可能造成各内核版本不一致，修复后再次执行同一命令，报错期间不要重启。升级不接受 `--running-only`。
 
 ### 从 1.2.0 升级
 
@@ -287,7 +268,7 @@ Debian 12，6.1.0-59-cloud-amd64。在存在大小包 RTT 差异的同一条线�
 
 ## English quick start
 
-Existing managed 1.3.0 installs can use `--upgrade` and reboot once after verifying DKMS. Use the pinned root or sudo command above on the **TCP sender**. The installer selects `andybbr` as the default for new TCP connections, keeps existing TCP tuning, and pauses recognized BBR reset rules in tcp-edge, dedicated systemd services and system cron. Use `--module-only` to skip activation and rule changes. Check `ss -tin` on a new connection. Keep matching headers installed for DKMS. Only Debian 12 x86_64 was tested live. Higher throughput may involve more retransmissions.
+Use the same command above for fresh installs and managed upgrades from 1.3.0 or later. Verify DKMS before rebooting to replace a loaded module. Run the command on the **TCP sender**. The installer selects `andybbr` as the default for new TCP connections, keeps existing TCP tuning, and pauses recognized BBR reset rules in tcp-edge, dedicated systemd services and system cron. Use `--module-only` to skip activation and rule changes. Check `ss -tin` on a new connection. Keep matching headers installed for DKMS. Only Debian 12 x86_64 was tested live. Higher throughput may involve more retransmissions.
 
 Remove any custom AndyBBR routes, then run `sudo bash install.sh --remove` with the same version. This restores managed rules and the original default if AndyBBR is still selected. Changes made independently since installation may require manual review.
 
