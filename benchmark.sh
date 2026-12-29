@@ -44,7 +44,7 @@ ip -n "$a" route add default via 198.18.1.2
 ip -n "$c" route add default via 198.18.2.1
 ns "$b" sysctl -q -w net.ipv4.ip_forward=1
 ns "$a" tc qdisc replace dev send0 root fq
-ns "$c" timeout 490 iperf3 -s -p 5123 >peer.log 2>&1 & 
+ns "$c" timeout 490 iperf3 -s -p 5123 >peer.log 2>&1 &
 ns "$c" timeout 490 iperf3 -s -p 5124 >peer2.log 2>&1 &
 sleep .25
 dst=198.18.2.2
