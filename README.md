@@ -1,10 +1,10 @@
-# AndyBBR 1.3.0
+# AndyBBR 1.4.0
 
-**给小包和大包往返延迟明显不同的 TCP 线路做单独调优。** AndyBBR 是基于 Linux BBRv1 的实验性拥塞控制模块，注册为 `andybbr`，与内核自带的 `bbr` 和 `cubic` 共存。**1.3.0 安装后立即将新 TCP 连接的默认算法设为 `andybbr`，卸载时恢复原默认值。** 继续使用系统已有的 TCP 缓冲区、队列、MTU 和网卡参数，不替换内核自带的 `tcp_bbr`。
+**给小包和大包往返延迟明显不同的 TCP 线路做单独调优。** AndyBBR 是基于 Linux BBRv1 的实验性拥塞控制模块，注册为 `andybbr`，与内核自带的 `bbr` 和 `cubic` 共存。**1.4.0 安装后立即将新 TCP 连接的默认算法设为 `andybbr`，卸载时恢复原默认值。** 继续使用系统已有的 TCP 缓冲区、队列、MTU 和网卡参数，不替换内核自带的 `tcp_bbr`。
 
 [一键安装](#一键安装) · [启用与验证](#启用与验证) · [支持范围](#支持范围) · [升级与卸载](#升级与卸载) · [测试记录](#测试记录)
 
-**English** · Experimental Linux TCP sender module for paths where bulk data has a substantially higher RTT than small packets. Installs through DKMS. Version 1.3.0 selects andybbr globally and restores the previous default on uninstall. [English quick start](#english-quick-start).
+**English** · Experimental Linux TCP sender module for paths where bulk data has a substantially higher RTT than small packets. Installs through DKMS. Version 1.4.0 selects andybbr globally and restores the previous default on uninstall. [English quick start](#english-quick-start).
 
 ## 什么时候值得试
 
@@ -12,34 +12,36 @@
 - 原版 BBR 在单流下载的前几秒冲高后持续变慢，约十秒后有时能恢复。对照 CUBIC 的速度相对平稳。
 - 能控制 TCP **发送端**。客户端运行 `iperf3 -R` 时，发送端是服务器。代理场景中，应在实际向客户端发送 TCP 数据的节点上测试。
 
-先把应用限速、CPU 饱和、接收窗口不足和持续丢包排除在外。单看 ping 无法确认是否适用。AndyBBR 可能增加重传和排队，尤其在拥塞链路上。[实测中，4 流满载时重传和延迟明显上升](#隔离测试)。共享线路建议先用 `--module-only` 选一个目标地址做对照。UDP、QUIC 和用户态拥塞控制不受此模块控制。
+先把应用限速、CPU 饱和、接收窗口不足和持续丢包排除在外。单看 ping 无法确认是否适用。AndyBBR 可能增加重传和排队，尤其在拥塞链路上。[1.4.0 已针对 1.3.0 的多流排队问题增加限制](#隔离测试)。共享线路建议先用 `--module-only` 选一个目标地址做对照。UDP、QUIC 和用户态拥塞控制不受此模块控制。
 
 ## 一键安装
 
+> **已安装 1.3.0** 请用[原地升级](#原地升级)命令，重启一次完成切换。
+>
 > **从 1.2.0 升级**请先按[升级与卸载](#升级与卸载)移除旧版及自行创建的专用路由。全新安装可直接运行下方命令。只想加载模块、保留当前默认算法和守护策略时，在安装命令末尾右括号之前加 `--module-only`。
 
-在**发送端 Linux 宿主机**运行。首个 HTTPS 下载需要可用的 CA 证书、curl 或 wget，以及 sh、mktemp 和管理员权限。安装引导脚本可补装 Bash 和 curl。建议先[审阅固定版本的安装脚本](https://github.com/iCyrene093/AndyBBR/blob/e15d91246cfd5723cf3afa8763ba21df4dc450df/install.sh)。下方两条命令任选一条。
+在**发送端 Linux 宿主机**运行。首个 HTTPS 下载需要可用的 CA 证书、curl 或 wget，以及 sh、mktemp 和管理员权限。安装引导脚本可补装 Bash 和 curl。建议先[审阅固定版本的安装脚本](https://github.com/iCyrene093/AndyBBR/blob/74ce209edf481261156a38bec9238ac1d0a1d419/install.sh)。下方两条命令任选一条。
 
 **已是 root**
 
 ```bash
-ref=e15d91246cfd5723cf3afa8763ba21df4dc450df; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sh "$f" "$ref")
+ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sh "$f" "$ref")
 ```
 
 **使用 sudo**
 
 ```bash
-ref=e15d91246cfd5723cf3afa8763ba21df4dc450df; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sudo sh "$f" "$ref")
+ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sudo sh "$f" "$ref")
 ```
 
-命令使用固定提交的 [bootstrap.sh](https://github.com/iCyrene093/AndyBBR/blob/e15d91246cfd5723cf3afa8763ba21df4dc450df/bootstrap.sh) 和安装器，拥塞控制模块仍为 1.3.0。安装器按需调用系统包管理器安装构建依赖，使用 DKMS 编译并加载 `tcp_andybbr`，写入 `/etc/modules-load.d/andybbr.conf`。安装器不重启系统或业务。已配置开发环境时可在命令末尾的右括号前加 `--no-deps`。不要把第三方镜像返回的未知脚本直接交给 root 执行。
+命令使用固定提交的 [bootstrap.sh](https://github.com/iCyrene093/AndyBBR/blob/74ce209edf481261156a38bec9238ac1d0a1d419/bootstrap.sh) 和安装器，拥塞控制模块为 1.4.0。安装器按需调用系统包管理器安装构建依赖，使用 DKMS 编译并加载 `tcp_andybbr`，写入 `/etc/modules-load.d/andybbr.conf`。安装器不重启系统或业务。已配置开发环境时可在命令末尾的右括号前加 `--no-deps`。不要把第三方镜像返回的未知脚本直接交给 root 执行。
 
 也可以先下载源码检查，再本地安装。
 
 ```bash
 git clone https://github.com/iCyrene093/AndyBBR.git
 cd AndyBBR
-git checkout e15d91246cfd5723cf3afa8763ba21df4dc450df
+git checkout 74ce209edf481261156a38bec9238ac1d0a1d419
 sudo bash install.sh
 ```
 
@@ -125,13 +127,31 @@ ip -4 route del "$peer/32" via "$gateway" dev "$dev" metric 43154
 
 | 验证级别 | 架构 | 版本 |
 |---|---|---|
-| Debian 12 实机加载 1.3.0，完成全局启用、卸载恢复、重装和 iperf3 验证 | x86_64 | 6.1.0-59-cloud-amd64 |
-| Debian 12 完成 1.3.0 的 DKMS 构建与安装，先前版本已在该内核运行 | x86_64 | 6.1.0-49-cloud-amd64 |
-| Debian 12 安装器自动补齐缺少的两个开发包，DKMS 构建并通过 vermagic 验证，未启动该内核 | x86_64 | 6.1.0-47-cloud-amd64 |
+| Debian 12 实机完成 1.3.0 → 1.4.0 升级、重启和 iperf3 验证 | x86_64 | 6.1.0-59-cloud-amd64 |
+| Debian 12 完成 1.4.0 的 DKMS 构建与安装，先前版本已在该内核运行 | x86_64 | 6.1.0-49-cloud-amd64 |
+| Debian 12，1.4.0 DKMS 构建并通过 vermagic 验证，未启动该内核 | x86_64 | 6.1.0-47-cloud-amd64 |
 | 上游发布版内核源码，完成目标文件编译 | x86_64 | 5.4、5.10、5.15、6.6、6.8、6.9、6.10、6.12、6.14、6.16、6.18、7.0、7.2、7.3 |
 | 上游发布版内核源码，完成目标文件交叉编译 | ARM64 | 5.15、6.12、6.18 |
 
-上游编译结果来自 1.2.0，1.3.0 的 C 代码仅更新版本标识。源码编译检查使用 GCC 12、准备好的内核构建树和 `make -C "$tree" M="$PWD" tcp_andybbr.o`。这一步检查 C 接口和结构体大小，未验证对应内核的符号导出、模块签名、加载或网络性能。构建脚本允许尝试 Linux 5.4–5.19、6.x 和 7.x。未列出的版本、其他架构和厂商修改内核仍需自行验证。
+上游编译结果来自 1.2.0。1.4.0 沿用相同的内核接口适配，增加了每条连接的判断逻辑，尚未逐一复测这些上游版本。源码编译检查使用 GCC 12、准备好的内核构建树和 `make -C "$tree" M="$PWD" tcp_andybbr.o`。这一步检查 C 接口和结构体大小，未验证对应内核的符号导出、模块签名、加载或网络性能。构建脚本允许尝试 Linux 5.4–5.19、6.x 和 7.x。未列出的版本、其他架构和厂商修改内核仍需自行验证。
+
+### 定制内核与失败重试
+
+1.4.0 根据目标内核头文件检测 TCP 接口。传统 `min_tso_segs` 回调提供分段下限，部分定制内核使用 `tso_segs(sk, mss_now)`，要求根据当前 MSS、发送节奏和设备限制计算目标分段数。两个回调分别实现。LLVM 内核优先选用对应主版本的工具，支持 [Kbuild 的 LLVM 版本后缀](https://docs.kernel.org/kbuild/llvm.html)。APT 会尝试获取匹配版本的 Clang、LLVM 和 LLD。PVE 按仓库选择 proxmox-headers 或旧版 pve-headers 包。
+
+| 发行内核 | 实际使用的开发包版本 | 验证范围 |
+|---|---|---|
+| [XanMod](https://xanmod.org/) LTS | `6.18.69-x64v3-xanmod2` | Clang 19.1.7，在隔离 DKMS 目录重现 1.3.0 失败，1.4.0 生成模块并核验 vermagic |
+| XanMod LTS | `6.18.69-x64v2-xanmod2`、`6.18.71-x64v1-xanmod1` | 完整模块编译、vermagic |
+| XanMod RT / 主线 | `6.18.69-rt-x64v3-xanmod2`、`7.3.11-x64v3-xanmod1` | 使用 Debian 13 的头文件和隔离的 glibc 2.41 运行构建辅助程序，以 Clang 19 编译和核验 vermagic，未验证原厂 Clang 21 环境 |
+| [Liquorix](https://liquorix.net/) | `7.3.11-1-liquorix-amd64` | 完整模块编译、vermagic |
+| [Proxmox VE](https://pve.proxmox.com/wiki/Package_Repositories) | `6.8.12-43-pve` | 完整模块编译、vermagic |
+
+以上定制内核均未启动或加载模块。请使用与发行版和内核一致的开发包。若 objtool 或 modpost 报 glibc 版本不匹配，请检查软件源对应的发行版，不要直接替换系统 libc。兼容接口检测不能保证所有厂商分支均能使用。
+
+**1.3.0 编译失败后如何重试**　直接运行上方 1.4.0 全新安装命令。安装器仅在旧版未加载、没有托管配置、DKMS 只有 `added` 记录、官方源码校验一致且有 `build/make.log` 时自动恢复。先将日志和源码备份到 `/var/lib/andybbr-failed-1.3.0-随机后缀/`，再通过 DKMS 移除这条失败记录。无需手动删除目录。
+
+若仍提示版本冲突，用 `dkms status -m andybbr` 确认各内核状态。已运行 1.3.0 的主机使用下方原地升级。只有旧版未被任何内核使用且确定要丢弃其注册记录时，才可在保留日志后执行 `sudo dkms remove andybbr/1.3.0 --all`。自定义源码、其他状态和曾安装于部分内核的记录均不会按上述失败逻辑自动清除。
 
 ### 发行版和依赖
 
@@ -149,9 +169,21 @@ ip -4 route del "$peer/32" via "$gateway" dev "$dev" metric 43154
 
 ## 升级与卸载
 
+### 原地升级
+
+使用官方 1.3.0 安装器且模块仍在运行的主机，执行下方命令。已是 root 可去掉 `sudo`。
+
+```bash
+ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sudo sh "$f" "$ref" --upgrade)
+```
+
+安装器先为识别到的所有内核编译 1.4.0，成功后再按内核安装，运行中的内核排在最后。保留原模式、守护规则备份和首次安装前的默认算法。已建立连接和监听套接字继续使用内存中的 1.3.0。**脚本本身不重启**。核对 `dkms status -m andybbr` 和 `modinfo -F version tcp_andybbr`，确认目标内核的磁盘版本为 1.4.0 后择时重启。重启会短暂中断连接。启动后以 `cat /sys/module/tcp_andybbr/version` 为准。
+
+安装阶段中断可能造成不同内核的磁盘版本不同。请先查看 DKMS 状态并修复，再重试 `--upgrade`，切勿在有错误时直接重启。此选项不能和 `--running-only` 一起使用。
+
 ### 从 1.2.0 升级
 
-先撤销自己添加的 `congctl andybbr` 路由、启动钩子或手动全局选择，等待占用旧模块的连接结束。用 1.2.0 对应的脚本卸载，再执行上方 1.3.0 安装命令。1.3.0 不会自动删除用户路由。
+先撤销自己添加的 `congctl andybbr` 路由、启动钩子或手动全局选择，等待占用旧模块的连接结束。用 1.2.0 对应的脚本卸载，再执行上方 1.4.0 安装命令。1.4.0 不会自动删除用户路由。
 
 ```bash
 ref=927fae94d75657d5d68e5775911b7cab2f4d4ccd; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | sudo bash -s -- --remove)
@@ -172,90 +204,90 @@ modinfo -k "$new_kernel" -F vermagic tcp_andybbr
 
 如果编译失败，保留可启动的旧内核并检查 `/var/lib/dkms/andybbr/` 内的 `make.log`。更新后检查 `uname -r`、`modprobe tcp_andybbr`、路由和新连接。DKMS 无法保证未来内核接口、第三方补丁或安全启动策略始终兼容。
 
-### 卸载 1.3.0 并恢复
+### 卸载 1.4.0 并恢复
 
 从源码目录执行 `sudo bash install.sh --remove`，或使用以下固定版本命令。
 
 ```bash
-ref=e15d91246cfd5723cf3afa8763ba21df4dc450df; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | sudo bash -s -- --remove)
+ref=74ce209edf481261156a38bec9238ac1d0a1d419; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | sudo bash -s -- --remove)
 ```
 
 全局模式自动撤销启动配置和暂停规则。若当前默认仍是 `andybbr`，恢复到首次安装前的算法。若已手动切换其他算法，则保留当前选择，原有守护规则恢复后仍可能再次应用其策略。原算法在当前内核不可用时，请先恢复其模块再重试。
 
-有自定义 AndyBBR 路由时需自行清理并重试卸载。若旧连接仍占用模块，不强制断开，待空闲后可运行 `modprobe -r tcp_andybbr` 或随下次重启释放。卸载保留 `/usr/src/andybbr-1.3.0` 和构建依赖。执行 `sysctl net.ipv4.tcp_congestion_control`、`dkms status -m andybbr` 检查结果。
+有自定义 AndyBBR 路由时需自行清理并重试卸载。若旧连接仍占用模块，不强制断开，待空闲后可运行 `modprobe -r tcp_andybbr` 或随下次重启释放。卸载保留 `/usr/src/andybbr-1.4.0` 和构建依赖。执行 `sysctl net.ipv4.tcp_congestion_control`、`dkms status -m andybbr` 检查结果。
 
 ## 测试记录
 
-### 1.3.0 全局模式
+### 1.4.0 真实线路
 
-Debian 12，6.1.0-59-cloud-amd64。相同端点与端口，单 TCP 流反向下载 10 秒，未设置目标专用路由。每种算法各测一轮，平均值按接收端统计。发送端用 `ss -tin` 核实算法。
+Debian 12，6.1.0-59-cloud-amd64。在存在大小包 RTT 差异的同一条线路上，使用 iperf3 反向单流测试 10 秒，保留启动期。两版各测 5 次，轮换先后顺序，只为测速端口选择发送算法，并通过 `ss -tin` 核对。1.4.0 的拥塞控制代码使用独立的临时注册名与 1.3.0 共存。下表对每项指标取各轮算术平均。原版 BBRv1 单次作为参考。
 
-| 发送算法 | 平均 Mbps | 第 2 秒 | 第 10 秒 | 重传次数 |
+| 算法 | 10 秒平均 Mbps | 第 10 秒 Mbps | TCP 重传次数 | 满载 ping P95 毫秒 |
 |---|---:|---:|---:|---:|
-| 内核 BBRv1 | 262 | 752 | 56 | 0 |
-| AndyBBR 1.3.0 | 2097 | 2219 | 2053 | 26548 |
+| 原版 BBRv1（1 次） | 570 | 160 | 3199 | 13.3 |
+| 1.3.0（5 次） | 2002 | 2150 | 27707 | 17.84 |
+| **1.4.0（5 次）** | **2046** | **2341** | **23623** | **15.84** |
 
-这次测试中 AndyBBR 持续吞吐更高，重传明显增多。单线路、各一次的结果无法推断其他线路的收益。
+1.3.0 和 1.4.0 的单轮平均速度中位数分别为 2055 和 2058 Mbps。新版在五组中三组均速更高，两组较低。结果支持本次保留前十秒加速的目标，不能保证每次更快。每轮末次发送端采样的 `bytes_retrans / bytes_sent` 平均值从 1.42% 降到 1.21%。重传不等同于网络实际丢包。
 
-安装前后核对 118 项 `net.core.*` 和 `net.ipv4.tcp_*` 值，只有默认算法、可用算法和允许算法列表变化。触发 tcp-edge 检查时未观察到切回。卸载后 118 项与基线一致，原配置文件哈希和文件保护恢复。另已完成一次整机重启，运行内核 6.1.0-59 自动加载 1.3.0 并选择 andybbr。更新后的安装器核实了三个内核的 DKMS 模块，未逐一重启备用内核。独立 systemd 和 cron 命令的识别与恢复使用隔离样例测试。
+随后使用公开源码原地升级并重启一次。确认系统自动选择 `andybbr` 后，不带临时选路规则的单次复测为平均 2054 Mbps、第 10 秒 2134 Mbps。重传 21493 次，ping P95 为 15.6 ms。该轮未计入上表。
 
-### 真实线路与共享瓶颈风险
+**真实四流与短连接**　同一线路四流下载 6 秒，各测 1 次。按原版 / 1.3.0 / 1.4.0 排列，吞吐为 1429 / 2090 / 2088 Mbps，重传为 3190 / 19058 / 17090 次，ping P95 为 16.7 / 28.5 / 20.4 ms。**在这条能触发补偿的真实线路上，1.4.0 的重传和满载延迟仍高于原版。** 对延迟优先的业务，建议先按路由测试。另做了 135 次从连接建立到接收完整响应的 TCP 测试，全部完成。每种算法每种大小各 15 次，不包含 DNS、TLS 和业务逻辑。
 
-**结论**　该版本能缓解特定线路前十秒的单流掉速。在多人共享、并发下载或延迟敏感的场景，可能增加排队、重传并挤占其他 TCP 流的带宽。若主要服务于这些场景，建议选用 `--module-only` 并按目标试用。
-
-- 整机重启后，同一条真实线路再次单流下载 10 秒。内核 BBRv1 平均 603 Mbps，第 10 秒 184 Mbps，重传 36 次。AndyBBR 平均 2102 Mbps，第 10 秒 2180 Mbps，重传 33068 次。末次发送端 `ss -tin` 快照中 `bytes_retrans / bytes_sent` 约为 0.006% 和 1.65%。重传字节比例不能直接当作网络丢包率。同步采样的 ping P95 分别为 13.3 和 16.7 ms。
-- 真实线路交替建立 90 条 TCP 短连接。每种尺寸每种算法 15 次，全部完成。按原版 / AndyBBR 顺序，建连至完整接收 1 KiB 的中位耗时为 50.59 / 51.08 ms，32 KiB 为 93.39 / 92.45 ms，1 MiB 为 436.86 / 445.85 ms。未包含 DNS、TLS 或应用处理时间。
+| 响应大小 | 原版 BBRv1 中位数 ms | 1.3.0 | 1.4.0 |
+|---|---:|---:|---:|
+| 1 KiB | 51.53 | 52.40 | 51.52 |
+| 32 KiB | 93.04 | 90.85 | 94.60 |
+| 1 MiB | 452.12 | 431.90 | 444.83 |
 
 ### 隔离测试
 
-同一台 Debian 12 主机上的三个网络命名空间模拟发送端、转发端和接收端，转发端使用 netem。每种场景每种算法测 3 轮，每轮 5 秒，第二轮颠倒顺序。表内每格按 **原版 BBRv1 / AndyBBR** 排列，取各轮结果的中位数。ping P95 是传输期间收到回复的第 95 百分位往返时间。表中的 RTT 为设定的双向基础延迟。
+同一台主机使用三个 Linux 网络命名空间模拟发送、转发、接收，转发端用 netem 设置延迟、带宽、队列与丢包。每格按 **原版 BBRv1 / 1.3.0 / 1.4.0** 排列。延迟列为带负载时收到 ping 回复的第 95 百分位。不同场景分组并行执行，1.4.0 在最后一次调整后单独重跑，受主机调度和随机丢包影响。
 
-| 模拟场景 | 吞吐 Mbps | TCP 重传次数 | ping P95 毫秒 |
+**持续满载**　每组各 25 秒，取单轮结果。
+
+| 模拟场景 | 吞吐 Mbps | 重传次数 | ping P95 毫秒 | 回复数（发出 495） |
+|---|---:|---:|---:|---:|
+| 4 流，80 Mbps，基础 RTT 10 ms，队列 220 包 | 75.47 / 75.38 / 75.47 | 14 / 10565 / 17 | 29.4 / 38.2 / 30.0 | 495 / 471 / 495 |
+| 8 流，30 Mbps，基础 RTT 6 ms，队列 300 包 | 28.67 / 28.67 / 28.67 | 0 / 0 / 0 | 65.1 / 84.7 / 65.4 | 495 / 495 / 495 |
+
+整机重启后，使用正式模块和仓库中的 `benchmark.sh --long` 额外复核。四流下原版和 1.4.0 各重传 14 次，ping P95 分别为 29.5 和 29.4 ms。八流下两者均无重传，ping P95 分别为 65.1 和 65.7 ms。四组 ping 均收到全部 495 个回复。
+
+**其他场景**　每个算法每种场景各测 3 轮，每轮 5 秒，按各项中位数统计。
+
+| 模拟场景 | 吞吐 Mbps | 重传次数 | ping P95 毫秒 |
 |---|---:|---:|---:|
-| 低延迟 2 ms / 150 Mbps | 143.26 / 143.25 | 2477 / 2451 | 5.6 / 5.66 |
-| 城域 16 ms / 50 Mbps | 47.34 / 47.34 | 186 / 186 | 21.5 / 21.7 |
-| 深队列 4 ms / 20 Mbps | 19.10 / 19.10 | 0 / 0 | 9.03 / 9.03 |
-| 浅队列 12 ms / 40 Mbps | 37.63 / 37.64 | 523 / 526 | 15 / 15 |
-| 单向随机丢包 0.5% / 50 Mbps | 47.42 / 47.49 | 97 / 103 | 18.2 / 18.4 |
-| 长 RTT 90 ms / 50 Mbps | 42.94 / 42.94 | 850 / 852 | 165 / 165 |
-| 应用限速 5 Mbps | 5.02 / 5.02 | 0 / 0 | 16.7 / 15.7 |
-| 4 流共享 80 Mbps | 76.28 / 75.98 | 14 / 2350 | 32.6 / 38.2 |
-| 与一条 CUBIC 流共享 30 Mbps | 4.36 / 6.16 | 2 / 4 | 74.7 / 71.7 |
+| 4 流共享 80 Mbps | 76.28 / 75.60 / 76.28 | 14 / 2465 / 12 | 32.7 / 38.2 / 32.3 |
+| 与 CUBIC 共享 30 Mbps | 4.29 / 6.93 / 4.52 | 2 / 2 / 2 | 74.7 / 72.1 / 74.9 |
+| 城域 16 ms / 50 Mbps | 47.34 / 47.34 / 47.34 | 187 / 187 / 187 | 23 / 22.9 / 22.9 |
+| 深队列 4 ms / 20 Mbps | 19.10 / 19.10 / 19.10 | 0 / 0 / 0 | 9.03 / 9.03 / 9.03 |
+| 浅队列 12 ms / 40 Mbps | 37.63 / 37.63 / 37.66 | 525 / 531 / 521 | 15.2 / 15.2 / 15.1 |
+| 0.5% 单向随机丢包 / 50 Mbps | 47.43 / 47.50 / 47.44 | 108 / 93 / 104 | 18.5 / 18.4 / 18.2 |
+| 低延迟 2 ms / 150 Mbps | 143.30 / 143.28 / 143.27 | 2427 / 2348 / 2383 | 5.66 / 5.67 / 5.57 |
+| 长 RTT 90 ms / 50 Mbps | 42.94 / 42.94 / 42.94 | 850 / 851 / 852 | 165 / 165 / 165 |
+| 应用限速 5 Mbps | 5.02 / 5.02 / 5.02 | 0 / 0 / 0 | 16.4 / 16.3 / 18.1 |
 
-与 CUBIC 同时传输时，另一条 CUBIC 流的中位吞吐从 24.28 降到 22.48 Mbps，约下降 7.4%。这是一个共享场景，无法推断所有竞争组合。
+与 CUBIC 并发的场景中，另一条 CUBIC 流的中位吞吐为 24.35 / 21.72 / 24.12 Mbps。结果适用于这些特定队列和链路，未覆盖所有共享瓶颈、真实移动网络、AQM 或长期生产负载。
 
-另做了两组 25 秒持续满载测试，各算法各一轮。
+**复测**　安装 `iperf3`、`iproute2`、`ethtool`、`jq`、`ping` 及常用命令行工具后，在测试主机运行 `sudo bash benchmark.sh` 或 `sudo bash benchmark.sh --long`。脚本对比当前安装的 `andybbr` 与原版 `bbr`，不改业务网卡和默认算法。需要内核支持网络命名空间、veth、fq 和 netem。结果路径在脚本启动时输出，终止时清理测试命名空间。
 
-| 模拟场景 | 吞吐 Mbps | TCP 重传次数 | ping P95 毫秒 | ping 回复数 |
-|---|---:|---:|---:|---:|
-| 4 流，80 Mbps，基础 RTT 10 ms，队列上限 220 包 | 75.46 / 75.33 | 13 / 10728 | 29.4 / 38.2 | 495 / 481（各发 495） |
-| 8 流，30 Mbps，基础 RTT 6 ms，队列上限 300 包 | 28.67 / 28.67 | 0 / 0 | 65.5 / 83.8 | 495 / 495（各发 495） |
-
-**为何会出现副作用**　低基础 RTT 下，纯粹由排队造成的数据 RTT 上升也可能触发窗口补偿。PROBE_BW 阶段的窗口增益最高可由 2 增至 3.875。瓶颈已满时，额外在途数据可能只增加等待时间和丢弃。没有重传也可能增加延迟。SSH、语音、游戏等共享该瓶颈的流量都可能受影响，即使其自身没有采用 AndyBBR。
-
-模拟环境有固定的队列、速率和计时精度，部分测试与同机其他任务重叠。结果用于识别风险，不能外推到全部网络。测试未覆盖真实移动网络切换、全部内核版本、长时间生产负载和不同 AQM 组合。原版对照为本机 Linux 6.1 的 BBRv1，未与 BBRv2/v3 比较。
-
-### 早期原型
-
-一条存在大小包 RTT 差异的线路，早期 1.1 算法实现，TCP 单流反向下载 10 秒。以下每组为一次测量，未剔除启动期。公开版 1.2.0 延续该窗口调整逻辑并增加跨版本适配。另在 1.2.0 上做了限速连通性复核，未将该轮计入下表。
-
-| 发送算法 | 平均 Mbps | 第 2 秒 | 第 10 秒 | 重传次数 |
-|---|---:|---:|---:|---:|
-| BBRv1 | 643 | 1959 | 135 | 77 |
-| CUBIC | 1519 | 1400 | 1629 | 271 |
-| AndyBBR 原型 1.1 | 2121 | 2228 | 2247 | 13262 |
-
-这条线路吞吐量上升的同时重传也更多。链路条件不同，结果可能相反。请根据自己的吞吐、延迟和重传数据决定是否使用。
+[逐轮数据和说明](tests/README.md) · [历史 1.3.0 测试](https://github.com/iCyrene093/AndyBBR/blob/5f8e4609f93f74aa228fbbe5c0db978f715a4aa3/README.md#测试记录)
 
 ## 工作原理
 
 基于 [Linux stable v6.1.174 的 tcp_bbr.c](https://github.com/gregkh/linux/blob/v6.1.174/net/ipv4/tcp_bbr.c)。保留原版 BBR 的带宽估计、发包节奏和最低 RTT 探测。额外记录当前和上一组各 8 个传输轮次的有效数据 RTT 最小值，过滤小规模在途数据、重传、延迟确认和应用受限的样本。
 
-当基准 RTT 不超过 20 ms、数据 RTT 至少为其两倍且满足其他限制时，只在 PROBE_BW 阶段调整拥塞窗口增益。补偿目标约为 1.1 倍数据路径带宽时延积，增益上限 3.875，补偿计算同时受 41 ms 带宽时延积约束。未使用 netem、人工等待或握手延迟。具体实现见 [tcp_andybbr.c](tcp_andybbr.c)。
+1.4.0 将判断限制在单个 TCP 套接字内。算法不统计全机连接数，不按地址或端口特判。
+
+1. 在 STARTUP 的前 6 个交付轮次内，记录 4–48 个在途包时的有效 RTT。要求至少两个样本，排除重传、延迟 ACK 和应用受限样本。早期和持续数据 RTT 的最小值都至少为基准的两倍，才能继续判断。
+2. 仅在 PROBE_BW 阶段、基准 RTT 不超过 20 ms、估算的基础带宽时延积至少 128 包时允许补偿。持续数据 RTT 超出早期值约三分之一，或 BBR 识别到长期限速时，使用原版窗口增益。估算补偿时最多计入早期 RTT 以上 3 ms，保留 41 ms 和 3.875 倍基础窗口增益上限。
+3. 每轮累计 TCP 报告的丢失段，与换轮时的在途包数比较。约 1% 以上时逐级降低补偿余量，约 10% 以上或计数饱和时退回原版窗口增益，压力消退后才再次允许补偿。平滑 RTT 高于早期 RTT 加上 10% 或 1 ms（取较大者）时，还会按超出部分的两倍收回额外窗口预算，最低退到原版增益。它是拥塞信号的近似值，不能解释为网络真实丢包率。
+
+正常路径保留 BBRv1 的发送节奏、STARTUP 和 PROBE_RTT。未添加延迟。早期样本不足、链路基准发生变化、队列在启动时已经拥塞等情况仍可能导致判断偏差。详见 [tcp_andybbr.c](tcp_andybbr.c)。
 
 ## English quick start
 
-Use the pinned root or sudo command above on the **TCP sender**. The installer selects `andybbr` as the default for new TCP connections, keeps existing TCP tuning, and pauses recognized BBR reset rules in tcp-edge, dedicated systemd services and system cron. Use `--module-only` to skip activation and rule changes. Check `ss -tin` on a new connection. Keep matching headers installed for DKMS. Only Debian 12 x86_64 was tested live. Higher throughput may involve more retransmissions.
+Existing managed 1.3.0 installs can use `--upgrade` and reboot once after verifying DKMS. Use the pinned root or sudo command above on the **TCP sender**. The installer selects `andybbr` as the default for new TCP connections, keeps existing TCP tuning, and pauses recognized BBR reset rules in tcp-edge, dedicated systemd services and system cron. Use `--module-only` to skip activation and rule changes. Check `ss -tin` on a new connection. Keep matching headers installed for DKMS. Only Debian 12 x86_64 was tested live. Higher throughput may involve more retransmissions.
 
 Remove any custom AndyBBR routes, then run `sudo bash install.sh --remove` with the same version. This restores managed rules and the original default if AndyBBR is still selected. Changes made independently since installation may require manual review.
 
