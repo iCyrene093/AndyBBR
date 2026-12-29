@@ -1,0 +1,9 @@
+*.ko
+*.o
+*.cmd
+*.mod
+*.mod.c
+*.symvers
+modules.order
+.tmp_versions/
+.DS_Store
