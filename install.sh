@@ -9,49 +9,142 @@ module=tcp_andybbr
 loadfile=/etc/modules-load.d/andybbr.conf
 die() { printf 'AndyBBR: %s\n' "$*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
-headers() { [[ -f /lib/modules/$kernel/build/Makefile ]]; }
-ready() { headers && has dkms && has make && has modprobe && (has gcc || has clang || has gcc-12); }
-
-deps() {
-    local -a packages=(dkms make)
-    local pkg flavor
-    if has apt-get; then
-        packages+=(gcc kmod iproute2)
-        if ! headers; then
-            packages+=("linux-headers-$kernel")
-        fi
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
-    elif has dnf || has yum; then
-        pkg=dnf
-        has dnf || pkg=yum
-        packages+=(gcc kmod elfutils-libelf-devel)
-        if ! headers; then packages+=("kernel-devel-$kernel"); fi
-        "$pkg" -y install "${packages[@]}"
-    elif has pacman; then
-        packages+=(gcc kmod)
-        if ! headers; then
-            [[ -r /usr/lib/modules/$kernel/pkgbase ]] || die "Install the matching headers for $kernel first."
-            flavor=$(cat "/usr/lib/modules/$kernel/pkgbase")
-            [[ $flavor =~ ^[a-zA-Z0-9_+.-]+$ ]] || die 'Invalid kernel package name.'
-            packages+=("$flavor-headers")
-        fi
-        pacman -S --needed --noconfirm "${packages[@]}"
-    elif has zypper; then
-        packages+=(gcc kmod kernel-devel)
-        if ! headers; then packages+=("kernel-${kernel##*-}-devel"); fi
-        zypper --non-interactive install "${packages[@]}"
-    elif has apk; then
-        packages+=(gcc musl-dev kmod)
-        if ! headers; then packages+=("linux-${kernel##*-}-dev"); fi
-        apk add "${packages[@]}"
-    elif has xbps-install; then
-        packages+=(gcc kmod)
-        if ! headers; then packages+=("linux$(cut -d. -f1,2 <<<"$kernel")-headers"); fi
-        xbps-install -y "${packages[@]}"
+# A matching Makefile alone is insufficient, especially after rolling upgrades.
+supported() { [[ $1 =~ ^(5\.([4-9]|1[0-9])|6\.[0-9]+|7\.[0-9]+)[.~-][a-zA-Z0-9.+_~-]+$ ]]; }
+headers() {
+    local tree=/lib/modules/$1/build
+    [[ -f $tree/Makefile && -f $tree/include/generated/autoconf.h ]] &&
+        grep -Fqx "#define UTS_RELEASE \"$1\"" "$tree/include/generated/utsrelease.h" 2>/dev/null
+}
+toolchain() {
+    local config=/lib/modules/$1/build/include/generated/autoconf.h major
+    if grep -qs '^#define CONFIG_CC_IS_CLANG 1' "$config"; then
+        echo clang
     else
-        die "Provide DKMS, make, kmod, a matching compiler and the headers for $kernel. Then rerun."
+        major=$(sed -n 's/^#define CONFIG_GCC_VERSION \([0-9]*\).*/\1/p' "$config")
+        if [[ $major =~ ^[0-9]+$ ]] && ((major >= 10000)); then echo "gcc-$((major/10000))"; else echo gcc; fi
     fi
+}
+compiler_ok() {
+    local cc
+    cc=$(toolchain "$1")
+    if [[ $cc == clang ]]; then has clang && has ld.lld && has llvm-ar && has llvm-nm && has llvm-objcopy
+    else has "$cc" || has gcc; fi
+}
+manager=unknown
+for candidate in apt-get dnf yum pacman zypper apk xbps-install; do
+    if has "$candidate"; then manager=$candidate; break; fi
+done
+header_package() {
+    local flavor k=$1
+    case $manager in
+        apt-get) echo "linux-headers-$k" ;;
+        dnf|yum) echo "kernel-devel-$k" ;;
+        pacman)
+            [[ -f /usr/lib/modules/$k/pkgbase ]] || return 1
+            flavor=$(cat "/usr/lib/modules/$k/pkgbase")
+            [[ $flavor =~ ^[a-zA-Z0-9_][a-zA-Z0-9_+.-]*$ ]] || return 1
+            echo "$flavor-headers" ;;
+        zypper) echo "kernel-devel kernel-${k##*-}-devel" ;;
+        apk) echo "linux-${k##*-}-dev" ;;
+        xbps-install) echo "linux$(cut -d. -f1,2 <<<"$k")-headers" ;;
+        *) return 1 ;;
+    esac
+}
+apt_updated=0
+packages() {
+    (($#)) || return 0
+    echo "Dependencies ($manager): $*"
+    case $manager in
+        apt-get)
+            if (( ! apt_updated )); then apt-get update || return 1; apt_updated=1; fi
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends "$@" ;;
+        dnf|yum) "$manager" -y install "$@" ;;
+        pacman) pacman -S --needed --noconfirm "$@" ;;
+        zypper) zypper --non-interactive install --no-recommends "$@" ;;
+        apk) apk add "$@" ;;
+        xbps-install) xbps-install -y "$@" ;;
+        *) echo "Install the listed dependencies using your distribution's package manager." >&2; return 1 ;;
+    esac
+}
+common_deps() {
+    local cmd ip_pkg=iproute2
+    local -a missing=()
+    case $manager in dnf|yum) ip_pkg=iproute ;; esac
+    for cmd in dkms make; do has "$cmd" || missing+=("$cmd"); done
+    if ! has modprobe || ! has modinfo; then missing+=(kmod); fi
+    has ip || missing+=("$ip_pkg")
+    has cmp || missing+=(diffutils)
+    if [[ -n $ref ]] && ! has curl; then missing+=(curl ca-certificates); fi
+    if [[ $mode == global && -f $desired ]]; then
+        if ! has lsattr || ! has chattr; then missing+=(e2fsprogs); fi
+        if ! has flock; then
+            case $manager in apt-get) missing+=(util-linux) ;; apk) missing+=(flock) ;; *) missing+=(util-linux) ;; esac
+        fi
+    fi
+    if ((${#missing[@]})); then
+        echo "Missing packages: ${missing[*]}"
+        ((check)) && return 0
+        (( ! skip )) || die 'Install missing dependencies or omit --no-deps.'
+        packages "${missing[@]}" || die 'Failed to install required tools.'
+        hash -r
+        for cmd in dkms make modprobe modinfo ip cmp; do has "$cmd" || die "Still missing $cmd."; done
+        if [[ -n $ref ]]; then has curl || die 'Still missing curl.'; fi
+    fi
+}
+prepare_kernel() {
+    local k=$1 names cc
+    local -a pkgs=()
+    if ! headers "$k"; then
+        names=$(header_package "$k") || names=''
+        echo "$k: missing or mismatched headers (${names:-manual setup required})"
+        if ((skip)) || [[ -z $names ]]; then return 1; fi
+        read -r -a pkgs <<<"$names"
+        packages "${pkgs[@]}" || return 1
+        headers "$k" || { echo "No exact UTS_RELEASE match for $k." >&2; return 1; }
+    fi
+    if ! compiler_ok "$k"; then
+        (( ! skip )) || return 1
+        cc=$(toolchain "$k")
+        if [[ $cc == clang ]]; then
+            packages clang llvm lld || return 1
+        else
+            pkgs=(gcc)
+            case $manager in
+                dnf|yum) pkgs+=(elfutils-libelf-devel) ;;
+                apk) pkgs+=(musl-dev) ;;
+                apt-get) if [[ $cc != gcc ]] && apt-cache show "$cc" >/dev/null 2>&1; then pkgs=("$cc"); fi ;;
+            esac
+            packages "${pkgs[@]}" || return 1
+        fi
+        compiler_ok "$k" || return 1
+    fi
+    echo "$k: verified headers, compiler target $(toolchain "$k")"
+}
+other_kernels=()
+discover_kernels() {
+    local path k
+    for path in /lib/modules/*; do
+        k=${path##*/}
+        [[ -d $path && $k != "$kernel" ]] && supported "$k" || continue
+        [[ -f /boot/vmlinuz-$k || -f /boot/vmlinux-$k || -f $path/vmlinuz || -f $path/modules.builtin ]] || continue
+        other_kernels+=("$k")
+    done
+}
+check_kernel() {
+    local k=$1
+    if headers "$k"; then
+        if compiler_ok "$k"; then echo "$k: headers and compiler present"
+        else echo "$k: missing compiler for $(toolchain "$k")"; fi
+    else
+        echo "$k: missing or mismatched headers ($(header_package "$k" || echo manual))"
+    fi
+}
+install_kernel() {
+    local k=$1
+    dkms install -m andybbr -v "$version" -k "$k" || return 1
+    [[ $(modinfo -k "$k" -F version "$module") == "$version" &&
+       $(modinfo -k "$k" -F vermagic "$module") == "$k "* ]]
 }
 
 state=/var/lib/andybbr
@@ -380,21 +473,31 @@ remove_module() {
 }
 
 main() {
-    local previous ref="" local_dir="" mode=global skip=0 f v
+    local previous ref="" local_dir="" mode=global skip=0 check=0 running=0 f v k
     local -a files=(Makefile dkms.conf build.sh tcp_andybbr.c)
     while (($#)); do
         case "$1" in
             --ref) ref=${2:?expected Git commit}; shift ;;
+            --check) check=1 ;;
+            --running-only) running=1 ;;
             --no-deps) skip=1 ;;
             --module-only) mode=module ;;
             --remove) mode=remove ;;
-            --help|-h) echo 'sudo bash install.sh [--no-deps] [--ref FULL_COMMIT] [--module-only | --remove]'; return ;;
+            --help|-h) echo 'sudo bash install.sh [--check] [--running-only] [--no-deps] [--ref FULL_COMMIT] [--module-only | --remove]'; return ;;
             *) die "Unknown argument $1" ;;
         esac
         shift
     done
-    [[ $EUID == 0 ]] || die 'Run as root.'
     [[ $(uname -s) == Linux ]] || die 'Linux required.'
+    if (( ! running )); then discover_kernels; fi
+    if ((check)); then
+        echo "Package manager: $manager. Running kernel: $kernel."
+        common_deps
+        check_kernel "$kernel"
+        for k in "${other_kernels[@]}"; do check_kernel "$k"; done
+        return 0
+    fi
+    [[ $EUID == 0 ]] || die 'Run as root.'
     umask 022
     if has flock; then
         exec 8>/run/andybbr-install.lock
@@ -404,7 +507,7 @@ main() {
         die 'A different AndyBBR is loaded. Remove it first.'
     fi
     if [[ $mode == remove ]]; then remove_module; return; fi
-    [[ $kernel =~ ^(5\.([4-9]|1[0-9])|6\.[0-9]+|7\.[0-9]+)[.~-] ]] || die "Unsupported kernel $kernel"
+    supported "$kernel" || die "Unsupported kernel $kernel"
     [[ -d /lib/modules/$kernel ]] || die 'Run on the host with a matching modules directory.'
     if [[ -f $state/mode ]]; then
         [[ $(cat "$state/mode") == "$mode" ]] || die 'Use --remove before changing installation mode.'
@@ -420,6 +523,7 @@ main() {
     trap 'exit 1' HUP INT TERM
     if [[ -n $ref ]]; then
         [[ $ref =~ ^[0-9a-f]{40}$ ]] || die 'Use a full Git commit.'
+        common_deps
         local_dir="$tmp"
         for f in "${files[@]}"; do
             curl -q --proto '=https' -fsSL --retry 2 "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/$f" -o "$tmp/$f"
@@ -430,8 +534,8 @@ main() {
     fi
     for f in "${files[@]}"; do [[ -s $local_dir/$f ]] || die "Missing $f"; done
     grep -Fqx "PACKAGE_VERSION=\"$version\"" "$local_dir/dkms.conf" || die 'Source version mismatch.'
-    if ! ready && ((skip == 0)); then deps; fi
-    ready || die "Install DKMS, kmod, make, a compiler and matching headers for $kernel."
+    if [[ -z $ref ]]; then common_deps; fi
+    prepare_kernel "$kernel" || die "Cannot prepare running kernel $kernel. Check enabled repositories and kernel headers."
     for v in /var/lib/dkms/andybbr/[0-9]*; do
         [[ ! -d $v || ${v##*/} == "$version" ]] || die 'Remove the previous DKMS version first.'
     done
@@ -442,7 +546,12 @@ main() {
         for f in "${files[@]}"; do install -m 644 "$local_dir/$f" "$source_dir/$f"; done
     fi
     if [[ ! -d /var/lib/dkms/andybbr/$version ]]; then dkms add -m andybbr -v "$version"; fi
-    dkms install -m andybbr -v "$version" -k "$kernel"
+    install_kernel "$kernel" || die "Build or module verification failed for $kernel."
+    for k in "${other_kernels[@]}"; do
+        if ! prepare_kernel "$k" || ! install_kernel "$k"; then
+            echo "WARNING: AndyBBR unverified on $k. Fix headers and DKMS before booting it." >&2
+        fi
+    done
     modprobe "$module" || die 'Module load failed. Check kernel log, version and Secure Boot signing policy.'
     [[ $(cat /sys/module/$module/version) == "$version" ]] || die 'Unexpected module version.'
     grep -qw andybbr /proc/sys/net/ipv4/tcp_available_congestion_control || die 'Algorithm not registered.'
