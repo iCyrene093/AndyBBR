@@ -12,36 +12,44 @@
 - 原版 BBR 在单流下载的前几秒冲高后持续变慢，约十秒后有时能恢复。对照 CUBIC 的速度相对平稳。
 - 能控制 TCP **发送端**。客户端运行 `iperf3 -R` 时，发送端是服务器。代理场景中，应在实际向客户端发送 TCP 数据的节点上测试。
 
-先把应用限速、CPU 饱和、接收窗口不足和持续丢包排除在外。单看 ping 无法确认是否适用。AndyBBR 可能增加重传和排队，尤其在拥塞链路上。请先选一个目标地址做对照。UDP、QUIC 和用户态拥塞控制不受此模块控制。
+先把应用限速、CPU 饱和、接收窗口不足和持续丢包排除在外。单看 ping 无法确认是否适用。AndyBBR 可能增加重传和排队，尤其在拥塞链路上。[实测中，4 流满载时重传和延迟明显上升](#隔离测试)。共享线路建议先用 `--module-only` 选一个目标地址做对照。UDP、QUIC 和用户态拥塞控制不受此模块控制。
 
 ## 一键安装
 
 > **从 1.2.0 升级**请先按[升级与卸载](#升级与卸载)移除旧版及自行创建的专用路由。全新安装可直接运行下方命令。只想加载模块、保留当前默认算法和守护策略时，在安装命令末尾右括号之前加 `--module-only`。
 
-在**发送端 Linux 宿主机**运行。需要 Bash、curl、CA 证书、iproute2、管理员权限，以及和运行内核匹配的开发包。建议先[审阅固定版本的安装脚本](https://github.com/iCyrene093/AndyBBR/blob/02ed417d00690db2f7e18fdb414827e6e69a88cb/install.sh)。下方两条命令任选一条。
+在**发送端 Linux 宿主机**运行。首个 HTTPS 下载需要可用的 CA 证书、curl 或 wget，以及 sh、mktemp 和管理员权限。安装引导脚本可补装 Bash 和 curl。建议先[审阅固定版本的安装脚本](https://github.com/iCyrene093/AndyBBR/blob/e15d91246cfd5723cf3afa8763ba21df4dc450df/install.sh)。下方两条命令任选一条。
 
 **已是 root**
 
 ```bash
-ref=02ed417d00690db2f7e18fdb414827e6e69a88cb; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | bash -s -- --ref "$ref")
+ref=e15d91246cfd5723cf3afa8763ba21df4dc450df; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sh "$f" "$ref")
 ```
 
 **使用 sudo**
 
 ```bash
-ref=02ed417d00690db2f7e18fdb414827e6e69a88cb; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | sudo bash -s -- --ref "$ref")
+ref=e15d91246cfd5723cf3afa8763ba21df4dc450df; (set -eu; f=$(mktemp); trap 'rm -f "$f"' EXIT; u="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/bootstrap.sh"; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' "$u" -o "$f"; else wget -qO "$f" "$u"; fi; sudo sh "$f" "$ref")
 ```
 
-命令固定到 1.3.0 的源码提交。安装器按需调用系统包管理器安装构建依赖，使用 DKMS 编译并加载 `tcp_andybbr`，写入 `/etc/modules-load.d/andybbr.conf`。安装器不重启系统或业务。已配置开发环境时可在命令末尾的右括号前加 `--no-deps`。不要把第三方镜像返回的未知脚本直接交给 root 执行。
+命令使用固定提交的 [bootstrap.sh](https://github.com/iCyrene093/AndyBBR/blob/e15d91246cfd5723cf3afa8763ba21df4dc450df/bootstrap.sh) 和安装器，拥塞控制模块仍为 1.3.0。安装器按需调用系统包管理器安装构建依赖，使用 DKMS 编译并加载 `tcp_andybbr`，写入 `/etc/modules-load.d/andybbr.conf`。安装器不重启系统或业务。已配置开发环境时可在命令末尾的右括号前加 `--no-deps`。不要把第三方镜像返回的未知脚本直接交给 root 执行。
 
 也可以先下载源码检查，再本地安装。
 
 ```bash
 git clone https://github.com/iCyrene093/AndyBBR.git
 cd AndyBBR
-git checkout 02ed417d00690db2f7e18fdb414827e6e69a88cb
+git checkout e15d91246cfd5723cf3afa8763ba21df4dc450df
 sudo bash install.sh
 ```
+
+### 自动检查依赖和多内核构建
+
+1. 默认检查运行内核和 `/lib/modules` 中可识别、在支持范围内的已安装内核。先准备运行内核，缺失的开发包通过本机已配置的软件源获取。检查 DKMS、make、kmod、iproute2、编译工具以及适用的守护管理工具。
+2. 用开发包生成的 `UTS_RELEASE` 检查版本，构建后再用 `modinfo` 核对模块版本和 `vermagic`。运行内核验证失败会中止，备用内核失败会逐项告警。请在切换到该内核前修复。不会强行安装不同版本的头文件来通过检查。
+3. Debian/Ubuntu 使用 `linux-headers-<内核版本>`，DNF/YUM 使用 `kernel-devel-<内核版本>`。其他包管理器按内核变体或系列寻找候选开发包。旧版本已下架、定制内核无包、仓库未提供 DKMS、签名或编译器不兼容时仍可能失败。安装器不会启用第三方软件源。构建环境可参考 [Linux 外部模块文档](https://docs.kernel.org/kbuild/modules.html) 和 [RHEL 内核模块构建说明](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/epub/managing_monitoring_and_updating_the_kernel/installing-the-kernel_assembly_the-linux-kernel)。
+
+源码目录下可运行 `bash install.sh --check` 只读检查依赖。`--running-only` 仅处理正在运行的内核，`--no-deps` 跳过安装依赖，`--module-only` 保留现有 TCP 默认值。通过 GitHub 安装时把参数加在命令最后的 `"$ref"` 和 `)` 之间。只读检查不会验证远端软件源是否仍供应目标软件包。
 
 ## 启用与验证
 
@@ -119,6 +127,7 @@ ip -4 route del "$peer/32" via "$gateway" dev "$dev" metric 43154
 |---|---|---|
 | Debian 12 实机加载 1.3.0，完成全局启用、卸载恢复、重装和 iperf3 验证 | x86_64 | 6.1.0-59-cloud-amd64 |
 | Debian 12 完成 1.3.0 的 DKMS 构建与安装，先前版本已在该内核运行 | x86_64 | 6.1.0-49-cloud-amd64 |
+| Debian 12 安装器自动补齐缺少的两个开发包，DKMS 构建并通过 vermagic 验证，未启动该内核 | x86_64 | 6.1.0-47-cloud-amd64 |
 | 上游发布版内核源码，完成目标文件编译 | x86_64 | 5.4、5.10、5.15、6.6、6.8、6.9、6.10、6.12、6.14、6.16、6.18、7.0、7.2、7.3 |
 | 上游发布版内核源码，完成目标文件交叉编译 | ARM64 | 5.15、6.12、6.18 |
 
@@ -168,7 +177,7 @@ modinfo -k "$new_kernel" -F vermagic tcp_andybbr
 从源码目录执行 `sudo bash install.sh --remove`，或使用以下固定版本命令。
 
 ```bash
-ref=02ed417d00690db2f7e18fdb414827e6e69a88cb; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | sudo bash -s -- --remove)
+ref=e15d91246cfd5723cf3afa8763ba21df4dc450df; (set -o pipefail; curl -qfsSL --proto '=https' "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" | sudo bash -s -- --remove)
 ```
 
 全局模式自动撤销启动配置和暂停规则。若当前默认仍是 `andybbr`，恢复到首次安装前的算法。若已手动切换其他算法，则保留当前选择，原有守护规则恢复后仍可能再次应用其策略。原算法在当前内核不可用时，请先恢复其模块再重试。
@@ -188,7 +197,43 @@ Debian 12，6.1.0-59-cloud-amd64。相同端点与端口，单 TCP 流反向下�
 
 这次测试中 AndyBBR 持续吞吐更高，重传明显增多。单线路、各一次的结果无法推断其他线路的收益。
 
-安装前后核对 118 项 `net.core.*` 和 `net.ipv4.tcp_*` 值，只有默认算法、可用算法和允许算法列表变化。触发 tcp-edge 检查时未观察到切回。卸载后 118 项与基线一致，原配置文件哈希和文件保护恢复。验证包含重装、systemd 服务重启和 DKMS 双内核安装，未重启主机。独立 systemd 和 cron 命令的识别与恢复使用隔离样例测试。
+安装前后核对 118 项 `net.core.*` 和 `net.ipv4.tcp_*` 值，只有默认算法、可用算法和允许算法列表变化。触发 tcp-edge 检查时未观察到切回。卸载后 118 项与基线一致，原配置文件哈希和文件保护恢复。另已完成一次整机重启，运行内核 6.1.0-59 自动加载 1.3.0 并选择 andybbr。更新后的安装器核实了三个内核的 DKMS 模块，未逐一重启备用内核。独立 systemd 和 cron 命令的识别与恢复使用隔离样例测试。
+
+### 真实线路与共享瓶颈风险
+
+**结论**　该版本能缓解特定线路前十秒的单流掉速。在多人共享、并发下载或延迟敏感的场景，可能增加排队、重传并挤占其他 TCP 流的带宽。若主要服务于这些场景，建议选用 `--module-only` 并按目标试用。
+
+- 整机重启后，同一条真实线路再次单流下载 10 秒。内核 BBRv1 平均 603 Mbps，第 10 秒 184 Mbps，重传 36 次。AndyBBR 平均 2102 Mbps，第 10 秒 2180 Mbps，重传 33068 次。末次发送端 `ss -tin` 快照中 `bytes_retrans / bytes_sent` 约为 0.006% 和 1.65%。重传字节比例不能直接当作网络丢包率。同步采样的 ping P95 分别为 13.3 和 16.7 ms。
+- 真实线路交替建立 90 条 TCP 短连接。每种尺寸每种算法 15 次，全部完成。按原版 / AndyBBR 顺序，建连至完整接收 1 KiB 的中位耗时为 50.59 / 51.08 ms，32 KiB 为 93.39 / 92.45 ms，1 MiB 为 436.86 / 445.85 ms。未包含 DNS、TLS 或应用处理时间。
+
+### 隔离测试
+
+同一台 Debian 12 主机上的三个网络命名空间模拟发送端、转发端和接收端，转发端使用 netem。每种场景每种算法测 3 轮，每轮 5 秒，第二轮颠倒顺序。表内每格按 **原版 BBRv1 / AndyBBR** 排列，取各轮结果的中位数。ping P95 是传输期间收到回复的第 95 百分位往返时间。表中的 RTT 为设定的双向基础延迟。
+
+| 模拟场景 | 吞吐 Mbps | TCP 重传次数 | ping P95 毫秒 |
+|---|---:|---:|---:|
+| 低延迟 2 ms / 150 Mbps | 143.26 / 143.25 | 2477 / 2451 | 5.6 / 5.66 |
+| 城域 16 ms / 50 Mbps | 47.34 / 47.34 | 186 / 186 | 21.5 / 21.7 |
+| 深队列 4 ms / 20 Mbps | 19.10 / 19.10 | 0 / 0 | 9.03 / 9.03 |
+| 浅队列 12 ms / 40 Mbps | 37.63 / 37.64 | 523 / 526 | 15 / 15 |
+| 单向随机丢包 0.5% / 50 Mbps | 47.42 / 47.49 | 97 / 103 | 18.2 / 18.4 |
+| 长 RTT 90 ms / 50 Mbps | 42.94 / 42.94 | 850 / 852 | 165 / 165 |
+| 应用限速 5 Mbps | 5.02 / 5.02 | 0 / 0 | 16.7 / 15.7 |
+| 4 流共享 80 Mbps | 76.28 / 75.98 | 14 / 2350 | 32.6 / 38.2 |
+| 与一条 CUBIC 流共享 30 Mbps | 4.36 / 6.16 | 2 / 4 | 74.7 / 71.7 |
+
+与 CUBIC 同时传输时，另一条 CUBIC 流的中位吞吐从 24.28 降到 22.48 Mbps，约下降 7.4%。这是一个共享场景，无法推断所有竞争组合。
+
+另做了两组 25 秒持续满载测试，各算法各一轮。
+
+| 模拟场景 | 吞吐 Mbps | TCP 重传次数 | ping P95 毫秒 | ping 回复数 |
+|---|---:|---:|---:|---:|
+| 4 流，80 Mbps，基础 RTT 10 ms，队列上限 220 包 | 75.46 / 75.33 | 13 / 10728 | 29.4 / 38.2 | 495 / 481（各发 495） |
+| 8 流，30 Mbps，基础 RTT 6 ms，队列上限 300 包 | 28.67 / 28.67 | 0 / 0 | 65.5 / 83.8 | 495 / 495（各发 495） |
+
+**为何会出现副作用**　低基础 RTT 下，纯粹由排队造成的数据 RTT 上升也可能触发窗口补偿。PROBE_BW 阶段的窗口增益最高可由 2 增至 3.875。瓶颈已满时，额外在途数据可能只增加等待时间和丢弃。没有重传也可能增加延迟。SSH、语音、游戏等共享该瓶颈的流量都可能受影响，即使其自身没有采用 AndyBBR。
+
+模拟环境有固定的队列、速率和计时精度，部分测试与同机其他任务重叠。结果用于识别风险，不能外推到全部网络。测试未覆盖真实移动网络切换、全部内核版本、长时间生产负载和不同 AQM 组合。原版对照为本机 Linux 6.1 的 BBRv1，未与 BBRv2/v3 比较。
 
 ### 早期原型
 
