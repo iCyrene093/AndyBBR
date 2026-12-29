@@ -1,12 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Run with a full commit ID. Download completely before executing the installer.
+# Stable entry point. With no commit, consume the published main manifest.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ref=${1:-}
-case "$ref" in *[!a-f0-9]*) exit 2 ;; esac
-[ "${#ref}" -eq 40 ] || { echo 'Expected full Git commit.' >&2; exit 2; }
-shift
+ref=main
+case "${1:-}" in
+    ""|--*) ;;
+    *) ref=$1; shift
+       case "$ref" in *[!a-f0-9]*) exit 2 ;; esac
+       [ "${#ref}" -eq 40 ] || exit 2 ;;
+esac
 has() { command -v "$1" >/dev/null 2>&1; }
 [ "$(id -u)" = 0 ] || { echo 'Run as root.' >&2; exit 1; }
 if ! has bash || ! has curl; then
@@ -28,5 +31,15 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-curl -qfsSL --proto '=https' --retry 2 "https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref/install.sh" -o "$tmp/install.sh"
-bash "$tmp/install.sh" --ref "$ref" "$@"
+cd "$tmp"
+base="https://raw.githubusercontent.com/iCyrene093/AndyBBR/$ref"
+fetch() { curl -qfsSL --proto '=https' --retry 2 "$base/$1" -o "$1"; }
+fetch SHA256SUMS
+for file in install.sh Makefile build.sh dkms.conf tcp_andybbr.c; do
+    fetch "$file"
+    expected=$(awk -v f="$file" 'NF==2 && $2==f {print $1}' SHA256SUMS)
+    case "$expected" in *[!a-f0-9]*) exit 1 ;; esac
+    [ "${#expected}" -eq 64 ] || exit 1
+    printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
+done
+bash ./install.sh "$@"

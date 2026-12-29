@@ -176,8 +176,14 @@ check_kernel() {
 }
 install_kernel() {
     local k=$1
+    verify_kernel "$k" && return 0
     dkms install -m andybbr -v "$version" -k "$k" || return 1
-    [[ $(modinfo -k "$k" -F version "$module") == "$version" &&
+    verify_kernel "$k"
+}
+verify_kernel() {
+    local k=$1
+    LC_ALL=C dkms status -m andybbr -v "$version" -k "$k" | grep -Eq ":[[:space:]]*installed([[:space:]]|$)" || return 1
+    [[ $(modinfo -k "$k" -F version "$module" 2>/dev/null) == "$version" &&
        $(modinfo -k "$k" -F vermagic "$module") == "$k "* ]]
 }
 
@@ -534,32 +540,52 @@ SUMS
 # A loaded congestion-control module can be pinned by listeners. Keep it
 # running while DKMS stages the replacement for the next normal reboot.
 stage_upgrade() {
-    local k status
+    local k status old
     local -a targets=("${other_kernels[@]}" "$kernel")
     for k in "${targets[@]}"; do
         prepare_kernel "$k" || die "Cannot prepare $k. No switch requested."
     done
     for k in "${targets[@]}"; do
+        verify_kernel "$k" && continue
         dkms build -m andybbr -v "$version" -k "$k" ||
             die "Build failed for $k. Keep running the previous version."
     done
     # Replace the current boot kernel last. Do not unload in-use sockets.
     for k in "${targets[@]}"; do
-        install_kernel "$k" || die "Cannot verify $k. Check DKMS and retry --upgrade before rebooting."
+        install_kernel "$k" || die "Cannot verify $k. Check DKMS and rerun the installer before rebooting."
     done
-    if [[ -d /var/lib/dkms/andybbr/1.3.0 ]]; then
-        status=$(dkms status -m andybbr -v 1.3.0)
-        if grep -Eq ':[[:space:]]*installed' <<<"$status"; then
-            die 'A kernel still uses 1.3.0 on disk. Inspect dkms status before rebooting.'
-        fi
-        dkms remove andybbr/1.3.0 --all
-    fi
     for k in "${targets[@]}"; do
         [[ $(modinfo -k "$k" -F version "$module") == "$version" ]] ||
             die "Module missing for $k. Repair before rebooting."
     done
+    for old in "${retire[@]}"; do
+        status=$(LC_ALL=C dkms status -m andybbr -v "$old")
+        if grep -Eq ':[[:space:]]*installed' <<<"$status"; then
+            die "A kernel still uses $old on disk. Inspect dkms status before rebooting."
+        fi
+        dkms remove "andybbr/$old" --all
+    done
+    for k in "${targets[@]}"; do
+        verify_kernel "$k" || die "Verification failed for $k after cleanup. Do not reboot."
+    done
+    if [[ ! -d /sys/module/$module ]]; then
+        modprobe "$module" || die "Cannot load $module."
+    fi
+    if [[ $(cat /sys/module/$module/version) == "$version" ]]; then
+        echo "AndyBBR $version loaded. Saved settings preserved."
+        return
+    fi
     echo "AndyBBR $version staged. Current module and saved settings preserved."
     echo 'Reboot to finish, then check /sys/module/tcp_andybbr/version and the TCP default.'
+}
+
+older_managed() {
+    [[ $1 =~ ^(0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})$ ]] || return 1
+    local a b c x y z
+    IFS=. read -r a b c <<<"$1"
+    IFS=. read -r x y z <<<"$version"
+    (( (a > 1 || (a == 1 && b >= 3)) &&
+       (a < x || (a == x && (b < y || (b == y && c < z)))) ))
 }
 
 main() {
@@ -594,16 +620,36 @@ main() {
         exec 8>/run/andybbr-install.lock
         flock -n 8 || die 'Another installation is in progress.'
     fi
-    if ((upgrade)); then
-        [[ $mode == global && $running == 0 && -f $state/mode && -d /sys/module/$module &&
-           $(cat "/sys/module/$module/version") == 1.3.0 ]] ||
-            die '--upgrade requires a managed, loaded 1.3.0 installation and all kernels.'
-        mode=$(cat "$state/mode")
-        [[ $mode == global || $mode == module ]] || die 'Invalid saved installation mode.'
-    elif [[ -d /sys/module/$module && $(cat "/sys/module/$module/version") != "$version" ]]; then
-        die 'Different module loaded. For managed 1.3.0 use --upgrade, otherwise remove the old version first.'
+    local loaded="" old saved
+    local -a retire=()
+    if [[ -d /sys/module/$module ]]; then loaded=$(cat "/sys/module/$module/version"); fi
+    if [[ $mode == remove ]]; then
+        for v in /var/lib/dkms/andybbr/[0-9]*; do
+            [[ ! -d $v || ${v##*/} == "$version" ]] || die 'Use the matching installer to remove this version.'
+        done
+        remove_module
+        return
     fi
-    if [[ $mode == remove ]]; then remove_module; return; fi
+    if [[ -f $state/mode ]]; then
+        saved=$(cat "$state/mode")
+        [[ $saved == global || $saved == module ]] || die 'Invalid saved mode.'
+        [[ $mode != module || $saved == module ]] || die 'Cannot change mode during upgrade.'
+        mode=$saved
+        for v in /var/lib/dkms/andybbr/[0-9]*; do
+            [[ -d $v && ${v##*/} != "$version" ]] || continue
+            old=${v##*/}
+            older_managed "$old" || die "Unsupported or newer DKMS version: $old."
+            retire+=("$old")
+            upgrade=1
+        done
+        if [[ -n $loaded && $loaded != "$version" ]]; then
+            older_managed "$loaded" || die "Refusing downgrade from $loaded."
+            upgrade=1
+        fi
+        if ((upgrade && running)); then die 'Upgrade requires all installed kernels.'; fi
+    elif ((upgrade)) || [[ -n $loaded && $loaded != "$version" ]]; then
+        die 'Unmanaged installation. Check the original installer and routes first.'
+    fi
     supported "$kernel" || die "Unsupported kernel $kernel"
     [[ -d /lib/modules/$kernel ]] || die 'Run on the host with a matching modules directory.'
     if [[ -f $state/mode ]]; then
@@ -635,7 +681,7 @@ main() {
     prepare_kernel "$kernel" || die "Cannot prepare running kernel $kernel. Check enabled repositories and kernel headers."
     if (( ! upgrade )); then recover_failed_130; fi
     for v in /var/lib/dkms/andybbr/[0-9]*; do
-        if ((upgrade)) && [[ ${v##*/} == 1.3.0 ]]; then continue; fi
+        if ((upgrade)) && older_managed "${v##*/}"; then continue; fi
         [[ ! -d $v || ${v##*/} == "$version" ]] || die 'Remove the previous DKMS version first.'
     done
     if [[ -e $source_dir ]]; then
@@ -646,6 +692,11 @@ main() {
     fi
     if [[ ! -d /var/lib/dkms/andybbr/$version ]]; then dkms add -m andybbr -v "$version"; fi
     if ((upgrade)); then stage_upgrade; return; fi
+    if [[ $loaded == "$version" && -f $state/mode && -f $loadfile &&
+          ($mode == module || -f $state/active) ]]; then
+        stage_upgrade
+        return
+    fi
     install_kernel "$kernel" || die "Build or module verification failed for $kernel."
     for k in "${other_kernels[@]}"; do
         if ! prepare_kernel "$k" || ! install_kernel "$k"; then
