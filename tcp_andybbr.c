@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * AndyBBR 1.2.0, derived from net/ipv4/tcp_bbr.c in Linux v6.1.174.
+ * AndyBBR 1.3.0, derived from net/ipv4/tcp_bbr.c in Linux v6.1.174.
  * Changes by AndyBBR contributors, 2026-12-29: separate bulk RTT
  * sampling, bounded PROBE_BW cwnd gain and independent registration.
  * See README.md for the scope of the experiment and upstream source.
@@ -1253,4 +1253,4 @@ MODULE_AUTHOR("Yuchung Cheng <ycheng@google.com>");
 MODULE_AUTHOR("Soheil Hassas Yeganeh <soheil@google.com>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("AndyBBR with bounded bulk RTT window adjustment");
-MODULE_VERSION("1.2.0");
+MODULE_VERSION("1.3.0");
