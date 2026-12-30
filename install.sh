@@ -88,6 +88,12 @@ packages() {
     case $manager in
         apt-get)
             if (( ! apt_updated )); then apt-get update || return 1; apt_updated=1; fi
+            # A stale fallback image may outlive its exact Debian headers.
+            if [[ $# == 1 && $1 == linux-headers-* && $1 != "linux-headers-$kernel" ]] &&
+               has apt-cache && ! apt-cache show "$1" 2>/dev/null | grep -Fx "Package: $1" >/dev/null; then
+                echo "No exact APT package found for $1." >&2
+                return 1
+            fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends "$@" ;;
         dnf|yum) "$manager" -y install "$@" ;;
         pacman) pacman -S --needed --noconfirm "$@" ;;
@@ -490,7 +496,7 @@ activate() {
 }
 
 remove_module() {
-    local mode routes
+    local mode routes old
     [[ -f $state/mode ]] || die 'No managed installation. Use the installer matching the installed version.'
     mode=$(cat "$state/mode")
     [[ $mode == global || $mode == module ]] || die 'Invalid installation state.'
@@ -506,6 +512,10 @@ remove_module() {
     if [[ -d /sys/module/$module ]] && ! modprobe -r "$module"; then
         echo 'Module still loaded. Existing sockets can finish. Unload with modprobe -r tcp_andybbr when idle or reboot.' >&2
     fi
+    for old in "${retire[@]}"; do
+        dkms remove "andybbr/$old" --all
+        rm -f "$state/retained-$old"
+    done
     if [[ -d /var/lib/dkms/andybbr/$version ]]; then dkms remove "andybbr/$version" --all; fi
     rm -f "$state/mode" "$state/previous"
     rmdir "$state" 2>/dev/null || :
@@ -537,14 +547,35 @@ SUMS
     dkms remove andybbr/1.3.0 --all
 }
 
+# Only allow an older installation to remain on a deferred kernel.
+only_deferred() {
+    local line k found
+    while IFS= read -r line; do
+        [[ $line =~ :[[:space:]]*installed ]] || continue
+        found=0
+        for k in "$@"; do
+            if [[ $line == *", $k,"* ]]; then found=1; break; fi
+        done
+        ((found)) || return 1
+    done
+}
+
 # A loaded congestion-control module can be pinned by listeners. Keep it
 # running while DKMS stages the replacement for the next normal reboot.
 stage_upgrade() {
     local k status old
-    local -a targets=("${other_kernels[@]}" "$kernel")
-    for k in "${targets[@]}"; do
-        prepare_kernel "$k" || die "Cannot prepare $k. No switch requested."
+    local -a targets=() deferred=()
+    for k in "${other_kernels[@]}"; do
+        if ! verify_kernel "$k" && ! prepare_kernel "$k"; then
+            headers "$k" && die "Cannot prepare compiler for $k. No switch requested."
+            echo "WARNING: Skipping non-running kernel $k without matching headers. Install its headers and rerun before booting it." >&2
+            deferred+=("$k")
+            continue
+        fi
+        targets+=("$k")
     done
+    # main has already required exact headers and a compiler for this kernel.
+    targets+=("$kernel")
     for k in "${targets[@]}"; do
         verify_kernel "$k" && continue
         dkms build -m andybbr -v "$version" -k "$k" ||
@@ -561,9 +592,14 @@ stage_upgrade() {
     for old in "${retire[@]}"; do
         status=$(LC_ALL=C dkms status -m andybbr -v "$old")
         if grep -Eq ':[[:space:]]*installed' <<<"$status"; then
-            die "A kernel still uses $old on disk. Inspect dkms status before rebooting."
+            only_deferred "${deferred[@]}" <<<"$status" ||
+                die "A kernel still uses $old on disk. Inspect dkms status before rebooting."
+            touch "$state/retained-$old"
+            echo "WARNING: Keeping AndyBBR $old on the skipped kernel(s). Recheck DKMS before booting another kernel." >&2
+            continue
         fi
         dkms remove "andybbr/$old" --all
+        rm -f "$state/retained-$old"
     done
     for k in "${targets[@]}"; do
         verify_kernel "$k" || die "Verification failed for $k after cleanup. Do not reboot."
@@ -576,7 +612,7 @@ stage_upgrade() {
         return
     fi
     echo "AndyBBR $version staged. Current module and saved settings preserved."
-    echo 'Reboot to finish, then check /sys/module/tcp_andybbr/version and the TCP default.'
+    echo "To finish, boot a verified kernel (e.g. $kernel), then check /sys/module/tcp_andybbr/version and the TCP default."
 }
 
 older_managed() {
@@ -625,7 +661,11 @@ main() {
     if [[ -d /sys/module/$module ]]; then loaded=$(cat "/sys/module/$module/version"); fi
     if [[ $mode == remove ]]; then
         for v in /var/lib/dkms/andybbr/[0-9]*; do
-            [[ ! -d $v || ${v##*/} == "$version" ]] || die 'Use the matching installer to remove this version.'
+            [[ -d $v && ${v##*/} != "$version" ]] || continue
+            old=${v##*/}
+            older_managed "$old" && [[ -f $state/retained-$old ]] ||
+                die 'Use the matching installer to remove this version.'
+            retire+=("$old")
         done
         remove_module
         return

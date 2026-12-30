@@ -15,7 +15,7 @@ AndyBBR 是 Linux **TCP 发送端**的拥塞控制模块，基于 [BBRv1](https:
 **日常升级无需更换命令。** 提交 ID 指向固定的[引导脚本](https://github.com/iCyrene093/AndyBBR/blob/397ac71fab48c27aa33cc8a5a489d210ce7b842e/bootstrap.sh)，SHA-256 校验该脚本。它每次都读取 [main 的校验清单](https://github.com/iCyrene093/AndyBBR/blob/main/SHA256SUMS)，下载并校验当前稳定版。更换引导脚本时才需更新这两个值。若旧命令以 `ref=` 开头，请改用上面的命令。
 
 - **首次安装**自动检查依赖、匹配内核开发包并校验文件。默认让新 TCP 连接使用 `andybbr`，保留缓冲区、队列和 MTU 等设置，暂停能识别的 BBR 回切规则。
-- **升级**保留原安装模式和首次保存的默认算法。若提示 `staged`，先确认 DKMS 构建成功，再择机重启以加载新版。安装器不会自动重启。
+- **升级**保留原安装模式和首次保存的默认算法。缺少匹配头文件的备用内核会告警并跳过。若提示 `staged`，先确认下次启动的内核已通过 DKMS 验证，再择机重启。安装器不会自动重启。
 - **仅试用**可在源码目录运行 `sudo bash install.sh --module-only`，保留系统默认算法。详见[安装与维护](docs/installation.md)。
 
 ## 与系统原版 BBRv1 的实测对比
