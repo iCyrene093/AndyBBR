@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-version=1.4.0
+version=1.5.0
 kernel=$(uname -r)
 source_dir=/usr/src/andybbr-$version
 module=tcp_andybbr
