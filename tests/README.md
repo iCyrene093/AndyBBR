@@ -45,6 +45,7 @@ Linux 网络命名空间与 netem，10 秒，按 **1.4.0 / 1.5.0** 排列。14 /
 set -e
 bash tests/installer.sh
 python3 tests/upgrade.py
+python3 tests/headers.py
 python3 tests/check.py
 python3 tests/state.py
 python3 tests/queue.py

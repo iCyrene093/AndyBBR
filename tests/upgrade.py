@@ -16,6 +16,7 @@ uname() { if [[ $1 == -r ]]; then echo "$current"; else echo Linux; fi; }
 """
 mocks = r"""
 manager=apt-get
+debian_image() { return 1; }
 common_deps() { :; }
 check_config() { :; }
 has() { [[ $1 != flock ]]; }
@@ -67,7 +68,7 @@ def setup(root, old="1.4.0"):
         shutil.copy(repo / f, root)
     src = (repo / "install.sh").read_text()
     for path in ("/lib/modules/", "/sys/module/", "/var/lib/", "/usr/src/", "/boot/",
-                 "/etc/modules-load.d/", "/run/andybbr-install.lock"):
+                 "/etc/modules-load.d/", "/run/andybbr-install.lock", "/var/cache/apt/archives/"):
         src = src.replace(path, "${root}" + path)
     src = src.replace("$EUID", "0").replace('main "$@"', mocks)
     # Bash before 4.4 treats empty arrays as unbound even after initialization.

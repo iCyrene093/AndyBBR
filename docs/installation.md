@@ -19,9 +19,16 @@ bash install.sh --check
 
 ### 自动检查依赖和多内核构建
 
-1. 默认检查运行内核和 `/lib/modules` 中可识别、在支持范围内的已安装内核。先准备运行内核，缺失的开发包通过本机已配置的软件源获取。检查 DKMS、make、kmod、iproute2、编译工具以及适用的守护管理工具。
+1. 默认检查运行内核和 `/lib/modules` 中可识别、在支持范围内的已安装内核。先准备运行内核，缺失的开发包优先从本机缓存和已配置的软件源获取。检查 DKMS、make、kmod、iproute2、编译工具以及适用的守护管理工具。
 2. 用开发包生成的 `UTS_RELEASE` 检查版本，构建后再用 `modinfo` 核对模块版本和 `vermagic`。运行内核验证失败会中止，首次安装时备用内核失败会逐项告警。请在切换到该内核前修复。不会强行安装不同版本的头文件来通过检查。
 3. Debian/Ubuntu 使用 `linux-headers-<内核版本>`，DNF/YUM 使用 `kernel-devel-<内核版本>`。其他包管理器按内核变体或系列寻找候选开发包。旧版本已下架、定制内核无包、仓库未提供 DKMS、签名或编译器不兼容时仍可能失败。安装器不会启用第三方软件源。构建环境可参考 [Linux 外部模块文档](https://docs.kernel.org/kbuild/modules.html) 和 [RHEL 内核模块构建说明](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/epub/managing_monitoring_and_updating_the_kernel/installing-the-kernel_assembly_the-linux-kernel)。
+
+**APT 找不到旧内核头文件时**，安装器按以下顺序处理。
+
+- 优先复用本机已验证的构建目录。APT 缓存中的包须能与软件包索引的 SHA-256 对应。缺包时刷新索引并按完整内核名查找，包括已配置的 XanMod、Liquorix、Proxmox 软件源。PVE 同时识别 `proxmox-headers-` 和 `pve-headers-` 两种命名。不会自动导入厂商密钥或添加第三方仓库。
+- Debian 官方内核会根据本机已安装的镜像包版本、架构和发行版代号查询 [Debian Snapshot](https://snapshot.debian.org/)。仅此步骤需要 Python 3，缺失时尝试补装。查询会向 Debian 发送头文件包名和版本号。Ubuntu 和厂商内核不套用 Debian 快照。
+- 快照仅用于取回同版本的头文件、公共头文件和所需的 Kbuild 工具。临时 APT 索引只对目标历史快照放宽有效期检查，仍验证 Debian 签名和 SHA-256。其他依赖由系统现有软件源解析。安装前先模拟，若计划删除包或安装内核镜像则停止补装。不会持久修改 APT 源。
+- 快照不保证覆盖全部旧版本。若仍无法匹配，当前运行内核停止安装，缺头文件的备用内核会告警并保留已有模块。补齐后再次使用同一条命令。不要将其他版本的头文件链接到目标内核。
 
 源码目录下可运行 `bash install.sh --check` 只读检查依赖。`--running-only` 仅处理正在运行的内核，`--no-deps` 跳过安装依赖，`--module-only` 保留现有 TCP 默认值。带参数运行时请使用源码方式。只读检查不会验证远端软件源是否仍供应目标软件包。
 
@@ -90,7 +97,7 @@ ip -4 route del "$peer/32" via "$gateway" dev "$dev" metric 43154
 | `6.1.0-47-cloud-amd64`、`6.1.0-49-cloud-amd64` | 隔离环境 DKMS 升级及重复安装 |
 | `6.1.0-44-amd64`、`6.12.12+bpo-amd64` | 编译、vermagic 核对及加载测速 |
 
-本轮未做 1.5.0 整机重启测试。以下旧版本记录用于说明接口适配历史，不能视作 1.5.0 的验证结果。
+另在 Debian 12 上隔离下载并解包了 `6.1.0-44-amd64` 与 Debian 13 的 `6.12.121+deb13-amd64` 对应的快照包，核对了内核版本和符号表。前者使用快照头文件编译出 1.5.0 并核验 vermagic，后者未在 Debian 13 实机安装。以下旧版本记录用于说明接口适配历史，不能视作 1.5.0 的验证结果。
 
 ### 历史编译与运行记录
 

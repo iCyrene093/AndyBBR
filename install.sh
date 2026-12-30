@@ -88,12 +88,6 @@ packages() {
     case $manager in
         apt-get)
             if (( ! apt_updated )); then apt-get update || return 1; apt_updated=1; fi
-            # A stale fallback image may outlive its exact Debian headers.
-            if [[ $# == 1 && $1 == linux-headers-* && $1 != "linux-headers-$kernel" ]] &&
-               has apt-cache && ! apt-cache show "$1" 2>/dev/null | grep -Fx "Package: $1" >/dev/null; then
-                echo "No exact APT package found for $1." >&2
-                return 1
-            fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends "$@" ;;
         dnf|yum) "$manager" -y install "$@" ;;
         pacman) pacman -S --needed --noconfirm "$@" ;;
@@ -128,6 +122,220 @@ common_deps() {
         if [[ -n $ref ]]; then has curl || die 'Still missing curl.'; fi
     fi
 }
+# Installed image identity, never a version guessed from uname or the newest kernel.
+debian_image() {
+    local k=$1 name entry status ver arch source ID='' VERSION_CODENAME=''
+    [[ -r /etc/os-release && -r /usr/share/keyrings/debian-archive-keyring.gpg ]] || return 1
+    . /etc/os-release
+    [[ $ID == debian && $VERSION_CODENAME =~ ^[a-z]+$ ]] || return 1
+    for name in "linux-image-$k" "linux-image-$k-unsigned"; do
+        entry=$(dpkg-query -W -f='${db:Status-Status} ${Version} ${Architecture} ${source:Package}' "$name" 2>/dev/null) || continue
+        read -r status ver arch source <<<"$entry"
+        [[ $status == installed && $arch == "$(dpkg --print-architecture)" &&
+           ($source == linux || $source == linux-signed-"$arch") &&
+           $ver =~ ^[0-9][0-9a-zA-Z.+~-]*$ && $arch =~ ^[a-z0-9]+$ ]] || continue
+        printf '%s %s %s\n' "$ver" "$arch" "$VERSION_CODENAME"
+        return 0
+    done
+    return 1
+}
+
+# The fixed bootstrap verifies only install.sh and the four build inputs.
+# Keep the helper inline. Its only output files are authenticated .debs.
+snapshot_fetch() {
+    python3 -I - "$@" <<'PY_SNAPSHOT'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.request import urlopen
+
+kernel, version, arch, suite, dest = sys.argv[1:]
+header = "linux-headers-" + kernel
+base = "https://snapshot.debian.org"
+cache = Path("/var/cache/apt/archives")
+key = "/usr/share/keyrings/debian-archive-keyring.gpg"
+dest = Path(dest)
+env = dict(os.environ, LC_ALL="C")
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+def candidates():
+    # The API supplies timestamps only. APT authenticates the index and files.
+    with urlopen(f"{base}/mr/binary/{header}/{version}/binfiles?fileinfo=1", timeout=12) as response:
+        data = json.loads(response.read(1024 * 1024))
+    dates = {}
+    for item in data["result"]:
+        if item["architecture"] != arch:
+            continue
+        for rec in data["fileinfo"][item["hash"]]:
+            archive, stamp = rec["archive_name"], rec["first_seen"]
+            if archive in ("debian-security", "debian") and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp):
+                dates.setdefault(archive, stamp)
+    if "debian-security" in dates:
+        yield "debian-security", dates["debian-security"], suite + "-security"
+    if "debian" in dates:
+        if "~bpo" in version:
+            yield "debian", dates["debian"], suite + "-backports"
+        else:
+            yield "debian", dates["debian"], suite
+            yield "debian", dates["debian"], suite + "-proposed-updates"
+
+def fetch(root, archive, stamp, release):
+    print(f"{kernel}: checking Debian Snapshot {release} {stamp}", flush=True)
+    for sub in ("lists", "empty", "downloads"):
+        (root / sub).mkdir(mode=0o755)
+    shutil.chown(root / "downloads", user="_apt")
+    config = root / "apt.conf"
+    # Do not run the host's update hooks or consult its sources in this APT process.
+    config.write_text(f'Dir::Etc::Parts "{root}/empty"; Dir::Etc::main "/dev/null";\n')
+    sources = root / "snapshot.list"
+    sources.write_text(f"deb [arch={arch} signed-by={key} check-valid-until=no] "
+                       f"{base}/archive/{archive}/{stamp}/ {release} main\n")
+    local = dict(env, APT_CONFIG=str(config))
+    opts = ["-o", f"Dir::Etc::sourcelist={sources}", "-o", "Dir::Etc::sourceparts=-",
+            "-o", f"Dir::State::lists={root}/lists", "-o", "Dir::State::status=/dev/null",
+            "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
+            "-o", "Acquire::Languages=none", "-o", "Acquire::https::Timeout=15",
+            "-o", "Acquire::Retries=1", "-o", "APT::Update::Error-Mode=any"]
+
+    def apt(cmd, *args):
+        return subprocess.check_output([cmd, *opts, *args], env=local, cwd=root / "downloads",
+                                       universal_newlines=True, timeout=100)
+
+    apt("apt-get", "update")
+    pending, files = [header], {}
+    while pending:
+        name = pending.pop()
+        if name in files:
+            continue
+        info = apt("apt-cache", "show", name + "=" + version)
+        record = dict(re.findall(r"^([A-Za-z0-9-]+): (.+)$", info.split("\n\n")[0], re.M))
+        if (record.get("Package") != name or record.get("Version") != version
+                or record.get("Architecture") not in ((arch,) if name == header else (arch, "all"))
+                or not re.fullmatch(r"[a-f0-9]{64}", record.get("SHA256", ""))):
+            raise ValueError("unexpected package metadata for " + name)
+        files[name] = record["SHA256"]
+        for dep in record.get("Depends", "").split(","):
+            pkg = dep.strip().split()[0] if dep.strip() else ""
+            if not re.fullmatch(r"linux-(headers|kbuild)-[0-9][a-z0-9.+~-]*", pkg):
+                continue
+            if pkg.startswith("linux-kbuild-"):
+                installed = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", pkg],
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                           universal_newlines=True).stdout.split()
+                if (len(installed) == 2 and installed[0] == "installed" and
+                        subprocess.call(["dpkg", "--compare-versions", installed[1], "ge", version]) == 0):
+                    continue
+            pending.append(pkg)
+    # Never expose historical repositories to the system dependency solver.
+    for name, expected in files.items():
+        for path in cache.glob(name + "_*.deb"):
+            if not path.is_symlink() and path.is_file() and digest(path) == expected:
+                shutil.copyfile(path, root / "downloads" / path.name)
+                break
+        else:
+            apt("apt-get", "download", name + "=" + version)
+    with tempfile.TemporaryDirectory(dir=dest) as stage:
+        copies = []
+        for deb in (root / "downloads").glob("*.deb"):
+            if deb.is_symlink() or not deb.is_file():
+                raise ValueError("unexpected download")
+            copies.append(shutil.copyfile(deb, Path(stage) / deb.name))
+        if sorted(map(digest, copies)) != sorted(files.values()):
+            raise ValueError("snapshot package SHA-256 mismatch")
+        for deb in copies:
+            Path(deb).replace(dest / Path(deb).name)
+
+try:
+    for archive, stamp, release in candidates():
+        try:
+            with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="andy-index.") as tmp:
+                root = Path(tmp)
+                root.chmod(0o755)
+                fetch(root, archive, stamp, release)
+            sys.exit(0)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print("Snapshot unavailable:", exc, file=sys.stderr)
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print("Snapshot lookup failed:", exc, file=sys.stderr)
+sys.exit(1)
+PY_SNAPSHOT
+}
+
+snapshot_headers() {
+    local k=$1 ver=$2 arch=$3 suite=$4 dir plan
+    if ! python3 -I -c 'import ssl, urllib.request' 2>/dev/null; then
+        packages python3 ca-certificates || return 1
+    fi
+    dir=$(mktemp -d "$tmp/headers.XXXXXXXX") || return 1
+    snapshot_fetch "$k" "$ver" "$arch" "$suite" "$dir" || return 1
+    local -a args=(--no-remove --no-install-recommends --reinstall install "$dir"/*.deb)
+    plan=$(LC_ALL=C apt-get -s "${args[@]}") || return 1
+    if grep -Eq '^(Remv |Inst (linux-image-|linux-signed-))' <<<"$plan"; then
+        echo "Refusing kernel image changes while restoring $k headers." >&2
+        return 1
+    fi
+    DEBIAN_FRONTEND=noninteractive apt-get -y "${args[@]}" || return 1
+    headers "$k" && [[ -s /lib/modules/$k/build/Module.symvers ]]
+}
+
+cached_header() {
+    local spec=$1 file hashes sha
+    compgen -G "/var/cache/apt/archives/${spec%%=*}_*.deb" >/dev/null || return 1
+    hashes=$(apt-cache show "$spec" 2>/dev/null | awk '/^SHA256: / {print $2}') || return 1
+    [[ -n $hashes ]] || return 1
+    for file in /var/cache/apt/archives/"${spec%%=*}"_*.deb; do
+        [[ -f $file && ! -L $file ]] || continue
+        sha=$(sha256sum "$file") || continue
+        grep -Fxq "${sha%% *}" <<<"$hashes" && return 0
+    done
+    return 1
+}
+
+apt_headers() {
+    local k=$1 name=$2 identity='' ver='' arch='' suite='' spec
+    local -a names=("$name")
+    if [[ $k == *-pve ]]; then
+        names=("proxmox-headers-$k" "pve-headers-$k")
+    elif identity=$(debian_image "$k"); then
+        read -r ver arch suite <<<"$identity"
+    fi
+    # APT checks cached packages against its own index. Never trust a bare .deb.
+    for name in "${names[@]}"; do
+        spec=$name${ver:+=$ver}
+        if cached_header "$spec" &&
+           DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-remove --no-install-recommends \
+               --reinstall -y install "$spec" && headers "$k"; then
+            return 0
+        fi
+    done
+    if ((apt_updated)) || apt-get update; then
+        apt_updated=1
+        for name in "${names[@]}"; do
+            spec=$name${ver:+=$ver}
+            apt-cache show "$spec" 2>/dev/null | grep -Fx "Package: $name" >/dev/null || continue
+            if DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends \
+                --reinstall -y install "$spec" && headers "$k"; then
+                return 0
+            fi
+        done
+    fi
+    echo "No usable exact APT headers for $k." >&2
+    [[ -n $ver ]] || return 1
+    snapshot_headers "$k" "$ver" "$arch" "$suite"
+}
+
 prepare_kernel() {
     local k=$1 names cc
     local -a pkgs=()
@@ -135,8 +343,12 @@ prepare_kernel() {
         names=$(header_package "$k") || names=''
         echo "$k: missing or mismatched headers (${names:-manual setup required})"
         if ((skip)) || [[ -z $names ]]; then return 1; fi
-        read -r -a pkgs <<<"$names"
-        packages "${pkgs[@]}" || return 1
+        if [[ $manager == apt-get ]]; then
+            apt_headers "$k" "$names" || return 1
+        else
+            read -r -a pkgs <<<"$names"
+            packages "${pkgs[@]}" || return 1
+        fi
         headers "$k" || { echo "No exact UTS_RELEASE match for $k." >&2; return 1; }
     fi
     if ! compiler_ok "$k"; then
